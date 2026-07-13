@@ -45,7 +45,12 @@ async def provision_langchain_model(
             default_type, tier=tier, **kwargs
         )
 
-    logger.debug(f"Using model: {model}")
+    if model is not None:
+        logger.debug(
+            "Using model {} ({})",
+            getattr(model, "model_name", type(model).__name__),
+            selection_reason,
+        )
 
     if model is None:
         logger.error(
@@ -66,7 +71,7 @@ async def provision_langchain_model(
             f"model_id={model_id}, default_type={default_type}."
         )
         raise ConfigurationError(
-            f"Model is not a LanguageModel: {model}. "
+            f"Model is not a LanguageModel: {type(model).__name__}. "
             f"Please check that the model configured for '{default_type}' is a language model, not an embedding or speech model."
         )
 

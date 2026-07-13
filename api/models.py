@@ -330,8 +330,16 @@ class SettingsUpdate(BaseModel):
 
 # Sources API models
 class AssetModel(BaseModel):
+    # file_path is retained for one compatibility version, but only contains a
+    # basename in API responses. The absolute server path never leaves the API.
     file_path: Optional[str] = None
     url: Optional[str] = None
+    storage_key: Optional[str] = None
+    filename: Optional[str] = None
+    content_type: Optional[str] = None
+    size: Optional[int] = None
+    sha256: Optional[str] = None
+    download_url: Optional[str] = None
 
 
 class SourceCreate(BaseModel):

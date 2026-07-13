@@ -5,6 +5,8 @@ This test suite focuses on testing utility functions that perform actual logic
 without heavy mocking - string processing, validation, and algorithms.
 """
 
+from unittest.mock import AsyncMock, patch
+
 import pytest
 
 from open_notebook.utils import (
@@ -278,6 +280,27 @@ class TestContextBuilder:
         assert builder.notebook_id == "notebook:456"
         assert builder.max_tokens == 1000
         assert builder.include_insights is False
+
+    @pytest.mark.asyncio
+    async def test_build_uses_full_content_for_explicit_source_id(self):
+        """Single-source contexts should include full source text by default."""
+        builder = ContextBuilder(source_id="source:123", include_insights=True)
+
+        with (
+            patch.object(
+                builder, "_add_source_context", new=AsyncMock()
+            ) as mock_add_source_context,
+            patch.object(
+                builder, "_process_custom_params", new=AsyncMock()
+            ) as mock_process_custom_params,
+            patch.object(builder, "_format_response", return_value={}),
+        ):
+            await builder.build()
+
+        mock_add_source_context.assert_awaited_once_with(
+            "source:123", "full content insights"
+        )
+        mock_process_custom_params.assert_awaited_once()
 
 
 if __name__ == "__main__":

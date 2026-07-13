@@ -70,6 +70,32 @@ make frontend
 make worker
 ```
 
+On Windows, `make worker` now delegates to `python run_worker.py` so the
+worker keeps UTF-8 console output and won't crash on GBK code pages.
+
+For a native Windows stack without Docker, use the repository launchers:
+
+```powershell
+.\scripts\start-local.ps1
+.\scripts\status-local.ps1
+.\scripts\doctor.ps1
+.\scripts\stop-local.ps1
+```
+
+The Windows launcher runs the frontend from Next.js standalone output. It
+automatically rebuilds when frontend sources are newer than the current build,
+so it does not depend on a global npm launcher or the Turbopack development
+server.
+
+The readiness endpoint is `/health/ready`; it checks the database, migration
+version, worker heartbeat, and required model slots. Manual backups are exposed
+at `/api/system/backups`, and secret-scrubbed diagnostics at
+`/api/system/diagnostics`. Restore a backup while services are stopped with:
+
+```powershell
+.\scripts\restore-local.ps1 -BackupId "manual-YYYYMMDDTHHMMSSZ" -ConfirmRestore
+```
+
 ### Checking Status
 
 ```bash

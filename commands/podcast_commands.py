@@ -5,8 +5,9 @@ from typing import Optional
 
 from loguru import logger
 from pydantic import BaseModel
-from surreal_commands import CommandInput, CommandOutput, command
+from surreal_commands import CommandOutput, command
 
+from commands.tenant import TenantCommandInput, tenant_command
 from open_notebook.config import DATA_FOLDER
 from open_notebook.database.repository import ensure_record_id, repo_query
 from open_notebook.podcasts.models import (
@@ -48,7 +49,7 @@ def full_model_dump(model):
         return model
 
 
-class PodcastGenerationInput(CommandInput):
+class PodcastGenerationInput(TenantCommandInput):
     episode_profile: str
     speaker_profile: str
     episode_name: str
@@ -67,6 +68,7 @@ class PodcastGenerationOutput(CommandOutput):
 
 
 @command("generate_podcast", app="open_notebook", retry={"max_attempts": 1})
+@tenant_command
 async def generate_podcast_command(
     input_data: PodcastGenerationInput,
 ) -> PodcastGenerationOutput:

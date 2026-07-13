@@ -7,7 +7,7 @@ spaces and special characters (GitHub issue #663).
 """
 
 import uuid
-from pathlib import PurePosixPath
+from pathlib import Path
 
 from commands.podcast_commands import build_episode_output_dir
 
@@ -22,7 +22,9 @@ class TestBuildEpisodeOutputDir:
 
     def test_path_structure(self):
         dir_name, output_dir = build_episode_output_dir("/data")
-        assert str(output_dir) == f"/data/podcasts/episodes/{dir_name}"
+        assert output_dir.name == dir_name
+        assert output_dir.parent.name == "episodes"
+        assert output_dir.parent.parent.name == "podcasts"
 
     def test_no_collision_between_calls(self):
         dir1, _ = build_episode_output_dir("/data")
@@ -55,10 +57,10 @@ class TestBuildEpisodeOutputDir:
                 f"Unexpected chars in directory name: {dir_component}"
             )
 
-    def test_path_works_on_posix(self):
+    def test_path_uses_native_filesystem_semantics(self):
         dir_name, output_dir = build_episode_output_dir("/data")
-        posix = PurePosixPath(str(output_dir))
-        assert posix.parts == ("/", "data", "podcasts", "episodes", dir_name)
+        expected = Path("/data") / "podcasts" / "episodes" / dir_name
+        assert output_dir == expected
 
     def test_directory_can_be_created(self, tmp_path):
         """Create the directory on the real filesystem."""

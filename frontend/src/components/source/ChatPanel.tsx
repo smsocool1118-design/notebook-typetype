@@ -15,7 +15,8 @@ import rehypeKatex from 'rehype-katex'
 import {
   SourceChatMessage,
   SourceChatContextIndicator,
-  BaseChatSession
+  BaseChatSession,
+  RetrievalCitation
 } from '@/lib/types/api'
 import { ModelSelector } from './ModelSelector'
 import { ContextIndicator } from '@/components/common/ContextIndicator'
@@ -56,6 +57,7 @@ interface ChatPanelProps {
   notebookContextStats?: NotebookContextStats
   // Notebook ID for saving notes
   notebookId?: string
+  citations?: RetrievalCitation[]
 }
 
 export function ChatPanel({
@@ -75,7 +77,8 @@ export function ChatPanel({
   title,
   contextType = 'source',
   notebookContextStats,
-  notebookId
+  notebookId,
+  citations = []
 }: ChatPanelProps) {
   const { t } = useTranslation()
   const chatInputId = useId()
@@ -263,6 +266,27 @@ export function ChatPanel({
                   {contextIndicators.notes.length} {contextIndicators.notes.length === 1 ? t('common.note') : t('common.notes')}
                 </Badge>
               )}
+            </div>
+          </div>
+        )}
+
+        {citations.length > 0 && (
+          <div className="border-t px-4 py-2">
+            <div className="flex flex-wrap gap-2">
+              {citations.map((citation) => (
+                <Button
+                  key={citation.citation_id}
+                  variant="outline"
+                  size="sm"
+                  className="h-7 max-w-full gap-1 text-xs"
+                  title={citation.snippet}
+                  onClick={() => handleReferenceClick('source', citation.source_id)}
+                >
+                  <FileText className="h-3 w-3 shrink-0" />
+                  [{citation.citation_id}] {citation.source_title}
+                  {citation.page ? ` · p.${citation.page}` : ''}
+                </Button>
+              ))}
             </div>
           </div>
         )}

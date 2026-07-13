@@ -41,6 +41,13 @@
   --radius-xl: calc(var(--radius) + 4px);
 }
 
+[dir='rtl'] .lucide-arrow-left,
+[dir='rtl'] .lucide-arrow-right,
+[dir='rtl'] .lucide-chevron-left,
+[dir='rtl'] .lucide-chevron-right {
+  transform: scaleX(-1);
+}
+
 :root {
   --radius: 0.65rem;
   --background: oklch(1 0 0);

@@ -9,6 +9,7 @@ from surreal_commands import submit_command
 from surrealdb import RecordID
 
 from open_notebook.database.repository import ensure_record_id, repo_query
+from open_notebook.database.tenant_context import get_current_user_id
 from open_notebook.domain.base import ObjectModel
 from open_notebook.exceptions import DatabaseOperationError, InvalidInputError
 
@@ -299,6 +300,11 @@ class Notebook(ObjectModel):
 class Asset(BaseModel):
     file_path: Optional[str] = None
     url: Optional[str] = None
+    storage_key: Optional[str] = None
+    filename: Optional[str] = None
+    content_type: Optional[str] = None
+    size: Optional[int] = None
+    sha256: Optional[str] = None
 
 
 class SourceEmbedding(ObjectModel):
@@ -359,6 +365,7 @@ class Source(ObjectModel):
     title: Optional[str] = None
     topics: Optional[List[str]] = Field(default_factory=list)
     full_text: Optional[str] = None
+    processing: Optional[Dict[str, Any]] = None
     command: Optional[Union[str, RecordID]] = Field(
         default=None, description="Link to surreal-commands processing job"
     )
@@ -383,6 +390,10 @@ class Source(ObjectModel):
 
     async def get_status(self) -> Optional[str]:
         """Get the processing status of the associated command"""
+        if self.processing:
+            stage = self.processing.get("stage")
+            if stage:
+                return str(stage)
         if not self.command:
             return None
 
@@ -397,6 +408,8 @@ class Source(ObjectModel):
 
     async def get_processing_progress(self) -> Optional[Dict[str, Any]]:
         """Get detailed processing information for the associated command"""
+        if self.processing:
+            return self.processing
         if not self.command:
             return None
 
@@ -443,7 +456,8 @@ class Source(ObjectModel):
         try:
             result = await repo_query(
                 """
-                select count() as chunks from source_embedding where source=$id GROUP ALL
+                SELECT count() AS chunks FROM source_embedding
+                WHERE source = $id AND (stale IS NONE OR stale = false) GROUP ALL
                 """,
                 {"id": ensure_record_id(self.id)},
             )
@@ -499,10 +513,14 @@ class Source(ObjectModel):
                 raise ValueError(f"Source {self.id} has no text to vectorize")
 
             # Submit the embed_source command
+            payload = {"source_id": str(self.id)}
+            owner = get_current_user_id() or self.user_id
+            if owner:
+                payload["user_id"] = owner
             command_id = submit_command(
                 "open_notebook",
                 "embed_source",
-                {"source_id": str(self.id)},
+                payload,
             )
 
             command_id_str = str(command_id)
@@ -550,14 +568,18 @@ class Source(ObjectModel):
         try:
             # Submit create_insight command (fire-and-forget)
             # Command handles retries internally for transaction conflicts
+            payload = {
+                "source_id": str(self.id),
+                "insight_type": insight_type,
+                "content": content,
+            }
+            owner = get_current_user_id() or self.user_id
+            if owner:
+                payload["user_id"] = owner
             command_id = submit_command(
                 "open_notebook",
                 "create_insight",
-                {
-                    "source_id": str(self.id),
-                    "insight_type": insight_type,
-                    "content": content,
-                },
+                payload,
             )
             logger.info(
                 f"Submitted create_insight command {command_id} for source {self.id} "
@@ -648,10 +670,14 @@ class Note(ObjectModel):
 
         # Submit embedding command (fire-and-forget) if note has content
         if self.id and self.content and self.content.strip():
+            payload = {"note_id": str(self.id)}
+            owner = get_current_user_id() or self.user_id
+            if owner:
+                payload["user_id"] = owner
             command_id = submit_command(
                 "open_notebook",
                 "embed_note",
-                {"note_id": str(self.id)},
+                payload,
             )
             logger.debug(f"Submitted embed_note command {command_id} for {self.id}")
             return command_id

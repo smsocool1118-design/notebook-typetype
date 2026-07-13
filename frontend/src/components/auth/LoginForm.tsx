@@ -15,7 +15,7 @@ import { LoadingSpinner } from '@/components/common/LoadingSpinner'
 import { useTranslation } from '@/lib/hooks/use-translation'
 
 export function LoginForm() {
-  const { t, language } = useTranslation()
+  const { t } = useTranslation()
   const { login, loginWithPassword, isLoading, error } = useAuth()
   const { authRequired, authMode, checkAuthRequired, hasHydrated, isAuthenticated } = useAuthStore()
   const [isCheckingAuth, setIsCheckingAuth] = useState(true)

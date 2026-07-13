@@ -1,3 +1,4 @@
+import hashlib
 import time
 from typing import Dict, List, Literal, Optional
 
@@ -5,6 +6,7 @@ from loguru import logger
 from pydantic import BaseModel
 from surreal_commands import CommandInput, CommandOutput, command, submit_command
 
+from commands.tenant import TenantCommandInput, tenant_command
 from open_notebook.ai.models import model_manager
 from open_notebook.database.repository import ensure_record_id, repo_insert, repo_query
 from open_notebook.domain.notebook import Note, Source, SourceInsight
@@ -31,7 +33,7 @@ def get_command_id(input_data: CommandInput) -> str:
     return "unknown"
 
 
-class RebuildEmbeddingsInput(CommandInput):
+class RebuildEmbeddingsInput(TenantCommandInput):
     mode: Literal["existing", "all"]
     include_sources: bool = True
     include_notes: bool = True
@@ -55,7 +57,7 @@ class RebuildEmbeddingsOutput(CommandOutput):
 # =============================================================================
 
 
-class CreateInsightInput(CommandInput):
+class CreateInsightInput(TenantCommandInput):
     """Input for creating a source insight with automatic retry on conflicts."""
 
     source_id: str
@@ -72,7 +74,7 @@ class CreateInsightOutput(CommandOutput):
     error_message: Optional[str] = None
 
 
-class EmbedNoteInput(CommandInput):
+class EmbedNoteInput(TenantCommandInput):
     """Input for embedding a single note."""
 
     note_id: str
@@ -87,7 +89,7 @@ class EmbedNoteOutput(CommandOutput):
     error_message: Optional[str] = None
 
 
-class EmbedInsightInput(CommandInput):
+class EmbedInsightInput(TenantCommandInput):
     """Input for embedding a single source insight."""
 
     insight_id: str
@@ -102,7 +104,7 @@ class EmbedInsightOutput(CommandOutput):
     error_message: Optional[str] = None
 
 
-class EmbedSourceInput(CommandInput):
+class EmbedSourceInput(TenantCommandInput):
     """Input for embedding a source (creates multiple chunk embeddings)."""
 
     source_id: str
@@ -118,7 +120,7 @@ class EmbedSourceOutput(CommandOutput):
     error_message: Optional[str] = None
 
 
-class LegacyEmbedSingleItemInput(CommandInput):
+class LegacyEmbedSingleItemInput(TenantCommandInput):
     """Input for the pre-1.6 embed_single_item command kept for queued jobs."""
 
     item_id: str
@@ -136,7 +138,7 @@ class LegacyEmbedSingleItemOutput(CommandOutput):
     error_message: Optional[str] = None
 
 
-class LegacyEmbedChunkInput(CommandInput):
+class LegacyEmbedChunkInput(TenantCommandInput):
     """Input for the pre-1.6 per-chunk embedding command kept for queued jobs."""
 
     source_id: str
@@ -153,7 +155,7 @@ class LegacyEmbedChunkOutput(CommandOutput):
     error_message: Optional[str] = None
 
 
-class LegacyVectorizeSourceInput(CommandInput):
+class LegacyVectorizeSourceInput(TenantCommandInput):
     """Input for the pre-1.6 vectorize_source command kept for queued jobs."""
 
     source_id: str
@@ -185,6 +187,7 @@ class LegacyVectorizeSourceOutput(CommandOutput):
         "retry_log_level": "debug",
     },
 )
+@tenant_command
 async def embed_note_command(input_data: EmbedNoteInput) -> EmbedNoteOutput:
     """
     Generate and store embedding for a single note.
@@ -243,18 +246,11 @@ async def embed_note_command(input_data: EmbedNoteInput) -> EmbedNoteOutput:
         )
 
     except ValueError as e:
-        # Permanent failure - don't retry
-        processing_time = time.time() - start_time
         cmd_id = get_command_id(input_data)
         logger.error(
             f"Failed to embed note {input_data.note_id} (command: {cmd_id}): {e}"
         )
-        return EmbedNoteOutput(
-            success=False,
-            note_id=input_data.note_id,
-            processing_time=processing_time,
-            error_message=str(e),
-        )
+        raise
     except Exception as e:
         # Transient failure - will be retried (surreal-commands logs final failure)
         cmd_id = get_command_id(input_data)
@@ -280,6 +276,7 @@ async def embed_note_command(input_data: EmbedNoteInput) -> EmbedNoteOutput:
         "retry_log_level": "debug",
     },
 )
+@tenant_command
 async def embed_insight_command(input_data: EmbedInsightInput) -> EmbedInsightOutput:
     """
     Generate and store embedding for a single source insight.
@@ -340,18 +337,11 @@ async def embed_insight_command(input_data: EmbedInsightInput) -> EmbedInsightOu
         )
 
     except ValueError as e:
-        # Permanent failure - don't retry
-        processing_time = time.time() - start_time
         cmd_id = get_command_id(input_data)
         logger.error(
             f"Failed to embed insight {input_data.insight_id} (command: {cmd_id}): {e}"
         )
-        return EmbedInsightOutput(
-            success=False,
-            insight_id=input_data.insight_id,
-            processing_time=processing_time,
-            error_message=str(e),
-        )
+        raise
     except Exception as e:
         # Transient failure - will be retried (surreal-commands logs final failure)
         cmd_id = get_command_id(input_data)
@@ -377,6 +367,7 @@ async def embed_insight_command(input_data: EmbedInsightInput) -> EmbedInsightOu
         "retry_log_level": "debug",
     },
 )
+@tenant_command
 async def embed_source_command(input_data: EmbedSourceInput) -> EmbedSourceOutput:
     """
     Generate and store embeddings for a source document.
@@ -451,15 +442,34 @@ async def embed_source_command(input_data: EmbedSourceInput) -> EmbedSourceOutpu
             )
 
         # 6. Bulk INSERT source_embedding records
-        records = [
-            {
-                "source": ensure_record_id(input_data.source_id),
-                "order": idx,
-                "content": chunk,
-                "embedding": embedding,
-            }
-            for idx, (chunk, embedding) in enumerate(zip(chunks, embeddings))
-        ]
+        embedding_model = await model_manager.get_embedding_model()
+        model_name = getattr(embedding_model, "model_name", None)
+        source_revision = hashlib.sha256(source.full_text.encode("utf-8")).hexdigest()
+        records = []
+        cursor = 0
+        for idx, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
+            char_start = source.full_text.find(chunk, max(0, cursor - 500))
+            if char_start < 0:
+                char_start = cursor
+            char_end = char_start + len(chunk)
+            cursor = char_end
+            records.append(
+                {
+                    "source": ensure_record_id(input_data.source_id),
+                    "order": idx,
+                    "chunk_index": idx,
+                    "char_start": char_start,
+                    "char_end": char_end,
+                    "content": chunk,
+                    "content_hash": hashlib.sha256(chunk.encode("utf-8")).hexdigest(),
+                    "source_revision": source_revision,
+                    "embedding_model": model_name,
+                    "embedding_version": "v1",
+                    "embedding": embedding,
+                    "stale": False,
+                    "user_id": input_data.user_id,
+                }
+            )
 
         logger.debug(f"Inserting {len(records)} source_embedding records")
         await repo_insert("source_embedding", records)
@@ -478,19 +488,11 @@ async def embed_source_command(input_data: EmbedSourceInput) -> EmbedSourceOutpu
         )
 
     except ValueError as e:
-        # Permanent failure - don't retry
-        processing_time = time.time() - start_time
         cmd_id = get_command_id(input_data)
         logger.error(
             f"Failed to embed source {input_data.source_id} (command: {cmd_id}): {e}"
         )
-        return EmbedSourceOutput(
-            success=False,
-            source_id=input_data.source_id,
-            chunks_created=0,
-            processing_time=processing_time,
-            error_message=str(e),
-        )
+        raise
     except Exception as e:
         # Transient failure - will be retried (surreal-commands logs final failure)
         cmd_id = get_command_id(input_data)
@@ -513,6 +515,7 @@ async def embed_source_command(input_data: EmbedSourceInput) -> EmbedSourceOutpu
         "retry_log_level": "debug",
     },
 )
+@tenant_command
 async def legacy_embed_single_item_command(
     input_data: LegacyEmbedSingleItemInput,
 ) -> LegacyEmbedSingleItemOutput:
@@ -534,6 +537,7 @@ async def legacy_embed_single_item_command(
             result = await embed_source_command(
                 EmbedSourceInput(
                     source_id=input_data.item_id,
+                    user_id=input_data.user_id,
                     execution_context=input_data.execution_context,
                 )
             )
@@ -542,6 +546,7 @@ async def legacy_embed_single_item_command(
             result = await embed_note_command(
                 EmbedNoteInput(
                     note_id=input_data.item_id,
+                    user_id=input_data.user_id,
                     execution_context=input_data.execution_context,
                 )
             )
@@ -550,6 +555,7 @@ async def legacy_embed_single_item_command(
             result = await embed_insight_command(
                 EmbedInsightInput(
                     insight_id=input_data.item_id,
+                    user_id=input_data.user_id,
                     execution_context=input_data.execution_context,
                 )
             )
@@ -567,18 +573,11 @@ async def legacy_embed_single_item_command(
         )
 
     except ValueError as e:
-        processing_time = time.time() - start_time
         logger.error(
             f"Failed legacy embed_single_item for "
             f"{input_data.item_type} {input_data.item_id}: {e}"
         )
-        return LegacyEmbedSingleItemOutput(
-            success=False,
-            item_id=input_data.item_id,
-            item_type=input_data.item_type,
-            processing_time=processing_time,
-            error_message=str(e),
-        )
+        raise
     except Exception as e:
         logger.debug(
             f"Transient error in legacy embed_single_item for "
@@ -599,6 +598,7 @@ async def legacy_embed_single_item_command(
         "retry_log_level": "debug",
     },
 )
+@tenant_command
 async def legacy_embed_chunk_command(
     input_data: LegacyEmbedChunkInput,
 ) -> LegacyEmbedChunkOutput:
@@ -621,21 +621,27 @@ async def legacy_embed_chunk_command(
             command_id=cmd_id,
         )
 
+        params = {
+            "source_id": ensure_record_id(input_data.source_id),
+            "order": input_data.chunk_index,
+            "content": input_data.chunk_text,
+            "embedding": embedding,
+        }
+        user_field = ""
+        if input_data.user_id:
+            params["user_id"] = input_data.user_id
+            user_field = '"user_id": $user_id,'
         await repo_query(
-            """
-            CREATE source_embedding CONTENT {
+            f"""
+            CREATE source_embedding CONTENT {{
                 "source": $source_id,
                 "order": $order,
                 "content": $content,
                 "embedding": $embedding,
-            };
+                {user_field}
+            }};
             """,
-            {
-                "source_id": ensure_record_id(input_data.source_id),
-                "order": input_data.chunk_index,
-                "content": input_data.chunk_text,
-                "embedding": embedding,
-            },
+            params,
         )
 
         return LegacyEmbedChunkOutput(
@@ -649,12 +655,7 @@ async def legacy_embed_chunk_command(
             f"Failed legacy embed_chunk for source {input_data.source_id} "
             f"chunk {input_data.chunk_index}: {e}"
         )
-        return LegacyEmbedChunkOutput(
-            success=False,
-            source_id=input_data.source_id,
-            chunk_index=input_data.chunk_index,
-            error_message=str(e),
-        )
+        raise
     except Exception as e:
         logger.debug(
             f"Transient error in legacy embed_chunk for source "
@@ -664,6 +665,7 @@ async def legacy_embed_chunk_command(
 
 
 @command("vectorize_source", app="open_notebook", retry=None)
+@tenant_command
 async def legacy_vectorize_source_command(
     input_data: LegacyVectorizeSourceInput,
 ) -> LegacyVectorizeSourceOutput:
@@ -680,6 +682,7 @@ async def legacy_vectorize_source_command(
         result = await embed_source_command(
             EmbedSourceInput(
                 source_id=input_data.source_id,
+                user_id=input_data.user_id,
                 execution_context=input_data.execution_context,
             )
         )
@@ -695,16 +698,8 @@ async def legacy_vectorize_source_command(
         )
 
     except ValueError as e:
-        processing_time = time.time() - start_time
         logger.error(f"Failed legacy vectorize_source for {input_data.source_id}: {e}")
-        return LegacyVectorizeSourceOutput(
-            success=False,
-            source_id=input_data.source_id,
-            total_chunks=0,
-            jobs_submitted=0,
-            processing_time=processing_time,
-            error_message=str(e),
-        )
+        raise
     except Exception as e:
         logger.debug(
             f"Transient error in legacy vectorize_source for "
@@ -728,6 +723,7 @@ async def legacy_vectorize_source_command(
         "retry_log_level": "debug",
     },
 )
+@tenant_command
 async def create_insight_command(
     input_data: CreateInsightInput,
 ) -> CreateInsightOutput:
@@ -762,13 +758,15 @@ async def create_insight_command(
             CREATE source_insight CONTENT {
                 "source": $source_id,
                 "insight_type": $insight_type,
-                "content": $content
+                "content": $content,
+                "user_id": $user_id
             };
             """,
             {
                 "source_id": ensure_record_id(input_data.source_id),
                 "insight_type": input_data.insight_type,
                 "content": input_data.content,
+                "user_id": input_data.user_id,
             },
         )
 
@@ -783,7 +781,7 @@ async def create_insight_command(
         submit_command(
             "open_notebook",
             "embed_insight",
-            {"insight_id": insight_id},
+            {"insight_id": insight_id, "user_id": input_data.user_id},
         )
         logger.debug(f"Submitted embed_insight command for {insight_id}")
 
@@ -800,18 +798,12 @@ async def create_insight_command(
         )
 
     except ValueError as e:
-        # Permanent failure - don't retry
-        processing_time = time.time() - start_time
         cmd_id = get_command_id(input_data)
         logger.error(
             f"Failed to create insight for source {input_data.source_id} "
             f"(command: {cmd_id}): {e}"
         )
-        return CreateInsightOutput(
-            success=False,
-            processing_time=processing_time,
-            error_message=str(e),
-        )
+        raise
     except Exception as e:
         # Transient failure - will be retried (surreal-commands logs final failure)
         cmd_id = get_command_id(input_data)
@@ -896,6 +888,7 @@ async def collect_items_for_rebuild(
 
 
 @command("rebuild_embeddings", app="open_notebook", retry=None)
+@tenant_command
 async def rebuild_embeddings_command(
     input_data: RebuildEmbeddingsInput,
 ) -> RebuildEmbeddingsOutput:
@@ -932,7 +925,10 @@ async def rebuild_embeddings_command(
                 "No embedding model configured. Please configure one in the Models section."
             )
 
-        logger.info(f"Embedding model configured: {EMBEDDING_MODEL}")
+        logger.info(
+            "Embedding model configured for rebuild ({})",
+            type(EMBEDDING_MODEL).__name__,
+        )
 
         # Collect items to process (returns IDs only)
         items = await collect_items_for_rebuild(
@@ -970,7 +966,7 @@ async def rebuild_embeddings_command(
                 submit_command(
                     "open_notebook",
                     "embed_source",
-                    {"source_id": source_id},
+                    {"source_id": source_id, "user_id": input_data.user_id},
                 )
                 sources_submitted += 1
 
@@ -990,7 +986,7 @@ async def rebuild_embeddings_command(
                 submit_command(
                     "open_notebook",
                     "embed_note",
-                    {"note_id": note_id},
+                    {"note_id": note_id, "user_id": input_data.user_id},
                 )
                 notes_submitted += 1
 
@@ -1010,7 +1006,7 @@ async def rebuild_embeddings_command(
                 submit_command(
                     "open_notebook",
                     "embed_insight",
-                    {"insight_id": insight_id},
+                    {"insight_id": insight_id, "user_id": input_data.user_id},
                 )
                 insights_submitted += 1
 
@@ -1049,15 +1045,6 @@ async def rebuild_embeddings_command(
         )
 
     except Exception as e:
-        processing_time = time.time() - start_time
         logger.error(f"Rebuild embeddings failed: {e}")
         logger.exception(e)
-
-        return RebuildEmbeddingsOutput(
-            success=False,
-            total_items=0,
-            jobs_submitted=0,
-            failed_submissions=0,
-            processing_time=processing_time,
-            error_message=str(e),
-        )
+        raise

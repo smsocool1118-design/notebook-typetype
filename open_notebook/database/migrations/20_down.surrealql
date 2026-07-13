@@ -1,0 +1,15 @@
+REMOVE INDEX IF EXISTS idx_episode_user ON episode;
+REMOVE INDEX IF EXISTS idx_model_user ON model;
+REMOVE INDEX IF EXISTS idx_credential_user ON credential;
+REMOVE INDEX IF EXISTS idx_source_insight_user ON source_insight;
+REMOVE INDEX IF EXISTS idx_source_embedding_user ON source_embedding;
+REMOVE INDEX IF EXISTS idx_transformation_user ON transformation;
+
+REMOVE FIELD IF EXISTS user_id ON episode;
+REMOVE FIELD IF EXISTS user_id ON speaker_profile;
+REMOVE FIELD IF EXISTS user_id ON episode_profile;
+REMOVE FIELD IF EXISTS user_id ON model;
+REMOVE FIELD IF EXISTS user_id ON credential;
+REMOVE FIELD IF EXISTS user_id ON source_insight;
+REMOVE FIELD IF EXISTS user_id ON source_embedding;
+REMOVE FIELD IF EXISTS user_id ON transformation;

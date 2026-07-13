@@ -14,8 +14,13 @@ from open_notebook.domain.notebook import ChatSession, Source
 from open_notebook.exceptions import (
     NotFoundError,
 )
+from open_notebook.graphs.source_chat import ensure_source_chat_graph_ready
 from open_notebook.graphs.source_chat import source_chat_graph as source_chat_graph
 from open_notebook.utils.graph_utils import get_session_message_count
+from open_notebook.utils.retrieval_context import (
+    RetrievalCitation,
+    RetrievalContextService,
+)
 
 router = APIRouter()
 
@@ -72,12 +77,17 @@ class SourceChatSessionWithMessagesResponse(SourceChatSessionResponse):
     context_indicators: Optional[ContextIndicator] = Field(
         None, description="Context indicators from last response"
     )
+    citations: List[RetrievalCitation] = Field(default_factory=list)
+    source_revisions: dict[str, str] = Field(default_factory=dict)
+    retrieval_mode: Optional[str] = None
+    fallback_reason: Optional[str] = None
 
 class SendMessageRequest(BaseModel):
     message: str = Field(..., description="User message content")
     model_override: Optional[str] = Field(
         None, description="Optional model override for this message"
     )
+    locale: str = Field("en-US", description="User interface locale")
 
 class SuccessResponse(BaseModel):
     success: bool = Field(True, description="Operation success status")
@@ -232,11 +242,9 @@ async def get_source_chat_session(
                 status_code=404, detail="Session not found for this source"
             )
 
-        # Get session state from LangGraph to retrieve messages
-        # Use sync get_state() in a thread since SqliteSaver doesn't support async
-        thread_state = await asyncio.to_thread(
-            source_chat_graph.get_state,
-            config=RunnableConfig(configurable={"thread_id": full_session_id}),
+        await ensure_source_chat_graph_ready()
+        thread_state = await source_chat_graph.aget_state(
+            config=RunnableConfig(configurable={"thread_id": full_session_id})
         )
 
         # Extract messages from state
@@ -277,6 +285,26 @@ async def get_source_chat_session(
             message_count=len(messages),
             messages=messages,
             context_indicators=context_indicators,
+            citations=(
+                thread_state.values.get("citations", [])
+                if thread_state and thread_state.values
+                else []
+            ),
+            source_revisions=(
+                thread_state.values.get("source_revisions", {})
+                if thread_state and thread_state.values
+                else {}
+            ),
+            retrieval_mode=(
+                thread_state.values.get("retrieval_mode")
+                if thread_state and thread_state.values
+                else None
+            ),
+            fallback_reason=(
+                thread_state.values.get("fallback_reason")
+                if thread_state and thread_state.values
+                else None
+            ),
         )
     except NotFoundError:
         raise HTTPException(status_code=404, detail="Source or session not found")
@@ -415,22 +443,43 @@ async def delete_source_chat_session(
 
 
 async def stream_source_chat_response(
-    session_id: str, source_id: str, message: str, model_override: Optional[str] = None
+    session_id: str,
+    source_id: str,
+    message: str,
+    model_override: Optional[str] = None,
+    locale: str = "en-US",
 ) -> AsyncGenerator[str, None]:
     """Stream the source chat response as Server-Sent Events."""
     try:
-        # Get current state
-        # Use sync get_state() in a thread since SqliteSaver doesn't support async
-        current_state = await asyncio.to_thread(
-            source_chat_graph.get_state,
-            config=RunnableConfig(configurable={"thread_id": session_id}),
+        await ensure_source_chat_graph_ready()
+        current_state = await source_chat_graph.aget_state(
+            config=RunnableConfig(configurable={"thread_id": session_id})
         )
 
         # Prepare state for execution
         state_values = current_state.values if current_state else {}
-        state_values["messages"] = state_values.get("messages", [])
+        existing_messages = list(state_values.get("messages", []))
+        prior_message_count = len(existing_messages)
+        state_values["messages"] = existing_messages
         state_values["source_id"] = source_id
         state_values["model_override"] = model_override
+        state_values["locale"] = locale
+
+        retrieval = await RetrievalContextService().for_source(source_id, message)
+        if retrieval.fallback_reason == "source_text_not_loaded":
+            raise ValueError("The source document text has not been loaded")
+        state_values["context"] = retrieval.context
+        state_values["citations"] = [
+            citation.model_dump() for citation in retrieval.citations
+        ]
+        state_values["source_revisions"] = retrieval.source_revisions
+        state_values["retrieval_mode"] = retrieval.retrieval_mode
+        state_values["fallback_reason"] = retrieval.fallback_reason
+        state_values["context_indicators"] = {
+            "sources": [source_id],
+            "insights": [],
+            "notes": [],
+        }
 
         # Add user message to state
         user_message = HumanMessage(content=message)
@@ -440,8 +489,7 @@ async def stream_source_chat_response(
         user_event = {"type": "user_message", "content": message, "timestamp": None}
         yield f"data: {json.dumps(user_event)}\n\n"
 
-        # Execute source chat graph synchronously (like notebook chat does)
-        result = source_chat_graph.invoke(
+        result = await source_chat_graph.ainvoke(
             input=state_values,  # type: ignore[arg-type]
             config=RunnableConfig(
                 configurable={"thread_id": session_id, "model_id": model_override}
@@ -450,7 +498,7 @@ async def stream_source_chat_response(
 
         # Stream the complete AI response
         if "messages" in result:
-            for msg in result["messages"]:
+            for msg in result["messages"][prior_message_count:]:
                 if hasattr(msg, "type") and msg.type == "ai":
                     ai_event = {
                         "type": "ai_message",
@@ -466,6 +514,20 @@ async def stream_source_chat_response(
                 "data": result["context_indicators"],
             }
             yield f"data: {json.dumps(context_event)}\n\n"
+
+        retrieval_event = {
+            "type": "retrieval",
+            "data": {
+                "citations": [
+                    citation.model_dump() for citation in retrieval.citations
+                ],
+                "source_revisions": retrieval.source_revisions,
+                "retrieval_mode": retrieval.retrieval_mode,
+                "fallback_reason": retrieval.fallback_reason,
+                "token_count": retrieval.token_count,
+            },
+        }
+        yield f"data: {json.dumps(retrieval_event)}\n\n"
 
         # Send completion signal
         completion_event = {"type": "complete"}
@@ -538,6 +600,7 @@ async def send_message_to_source_chat(
                 source_id=full_source_id,
                 message=request.message,
                 model_override=model_override,
+                locale=request.locale,
             ),
             media_type="text/event-stream",
             headers={

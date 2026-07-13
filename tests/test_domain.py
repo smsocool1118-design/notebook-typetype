@@ -543,6 +543,28 @@ class TestTransformationDomain:
         assert transform.apply_default is True
 
 
+class TestObjectModelOrdering:
+    """Test suite for ObjectModel order_by validation."""
+
+    @pytest.mark.asyncio
+    async def test_get_all_accepts_valid_order_by_clause(self):
+        from open_notebook.domain.base import ObjectModel
+
+        class TestObject(ObjectModel):
+            table_name = "test_object"
+
+        with patch(
+            "open_notebook.domain.base.repo_query",
+            new=AsyncMock(return_value=[]),
+        ) as mock_repo_query:
+            result = await TestObject.get_all(order_by="name asc")
+
+        assert result == []
+        mock_repo_query.assert_awaited_once_with(
+            "SELECT * FROM test_object  ORDER BY name asc"
+        )
+
+
 # ============================================================================
 # TEST SUITE 8: Content Settings
 # ============================================================================

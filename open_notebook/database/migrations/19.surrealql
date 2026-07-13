@@ -1,0 +1,24 @@
+-- Source processing lifecycle and safe asset metadata.
+DEFINE FIELD IF NOT EXISTS processing ON TABLE source FLEXIBLE TYPE option<object>;
+DEFINE FIELD IF NOT EXISTS asset.storage_key ON TABLE source TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS asset.filename ON TABLE source TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS asset.content_type ON TABLE source TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS asset.size ON TABLE source TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS asset.sha256 ON TABLE source TYPE option<string>;
+
+-- Retrieval metadata is optional so existing embeddings remain readable.
+DEFINE FIELD IF NOT EXISTS chunk_index ON TABLE source_embedding TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS char_start ON TABLE source_embedding TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS char_end ON TABLE source_embedding TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS page ON TABLE source_embedding TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS section ON TABLE source_embedding TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS content_hash ON TABLE source_embedding TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS source_revision ON TABLE source_embedding TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS embedding_model ON TABLE source_embedding TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS embedding_version ON TABLE source_embedding TYPE option<string>;
+
+UPDATE source SET processing = {
+    stage: IF array::len((SELECT VALUE id FROM source_embedding WHERE source = $parent.id LIMIT 1)) > 0 THEN 'ready' ELSE 'extracted' END,
+    progress: IF array::len((SELECT VALUE id FROM source_embedding WHERE source = $parent.id LIMIT 1)) > 0 THEN 100 ELSE 35 END,
+    updated_at: time::now()
+} WHERE processing IS NONE;

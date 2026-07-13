@@ -1,5 +1,11 @@
 import asyncio
+import hashlib
+import mimetypes
 import os
+import time
+import uuid
+from collections import defaultdict, deque
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -10,6 +16,7 @@ from fastapi import (
     Form,
     HTTPException,
     Query,
+    Request,
     UploadFile,
 )
 from fastapi.responses import FileResponse, Response
@@ -31,11 +38,56 @@ from api.models import (
 from commands.source_commands import SourceProcessingInput
 from open_notebook.config import UPLOADS_FOLDER
 from open_notebook.database.repository import ensure_record_id, repo_query
+from open_notebook.database.tenant_context import get_current_user_id
 from open_notebook.domain.notebook import Asset, Notebook, Source
 from open_notebook.domain.transformation import Transformation
 from open_notebook.exceptions import InvalidInputError, NotFoundError
 
 router = APIRouter()
+
+UPLOAD_CHUNK_SIZE = 1024 * 1024
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_SIZE_MB", "100")) * 1024 * 1024
+MAX_TENANT_STORAGE_BYTES = int(os.getenv("MAX_TENANT_STORAGE_MB", "2048")) * 1024 * 1024
+UPLOAD_RATE_LIMIT = int(os.getenv("UPLOAD_RATE_LIMIT", "20"))
+UPLOAD_RATE_WINDOW_SECONDS = int(os.getenv("UPLOAD_RATE_WINDOW_SECONDS", "300"))
+_upload_attempts: dict[str, deque[float]] = defaultdict(deque)
+ALLOWED_UPLOAD_EXTENSIONS = {
+    ".aac", ".csv", ".doc", ".docx", ".epub", ".html", ".htm", ".json",
+    ".m4a", ".md", ".mp3", ".mp4", ".odt", ".pdf", ".ppt", ".pptx",
+    ".rtf", ".srt", ".tsv", ".txt", ".wav", ".webm", ".xls", ".xlsx",
+    ".xml", ".yaml", ".yml",
+}
+
+
+def _enforce_upload_rate_limit(request: Request) -> None:
+    key = get_current_user_id() or (request.client.host if request.client else "local")
+    now = time.monotonic()
+    attempts = _upload_attempts[key]
+    while attempts and now - attempts[0] > UPLOAD_RATE_WINDOW_SECONDS:
+        attempts.popleft()
+    if len(attempts) >= UPLOAD_RATE_LIMIT:
+        raise HTTPException(
+            status_code=429,
+            detail="Upload rate limit exceeded. Please wait before trying again.",
+        )
+    attempts.append(now)
+
+
+async def _enforce_storage_quota(incoming_bytes: int) -> None:
+    uid = get_current_user_id()
+    if uid:
+        sizes = await repo_query(
+            "SELECT VALUE asset.size FROM source WHERE user_id = $user_id",
+            {"user_id": uid},
+        )
+    else:
+        sizes = await repo_query("SELECT VALUE asset.size FROM source")
+    current_bytes = sum(size for size in sizes if isinstance(size, int))
+    if current_bytes + incoming_bytes > MAX_TENANT_STORAGE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Storage quota exceeded. Delete unused sources before uploading.",
+        )
 
 
 def generate_unique_filename(original_filename: str, upload_folder: str) -> str:
@@ -71,27 +123,107 @@ def generate_unique_filename(original_filename: str, upload_folder: str) -> str:
 
 
 async def save_uploaded_file(upload_file: UploadFile) -> str:
-    """Save uploaded file to uploads folder and return file path."""
+    """Stream an upload to disk, enforce limits, then atomically publish it."""
     if not upload_file.filename:
         raise ValueError("No filename provided")
 
-    # Generate unique filename
+    suffix = Path(upload_file.filename).suffix.lower()
+    if suffix not in ALLOWED_UPLOAD_EXTENSIONS:
+        raise ValueError(f"Unsupported file type: {suffix or 'missing extension'}")
+
+    guessed_type, _ = mimetypes.guess_type(upload_file.filename)
+    declared_type = (upload_file.content_type or "").lower()
+    if (
+        declared_type
+        and declared_type != "application/octet-stream"
+        and guessed_type
+        and declared_type.split(";", 1)[0] != guessed_type
+    ):
+        logger.warning(
+            "Upload MIME mismatch for {}: declared={}, expected={}",
+            upload_file.filename,
+            declared_type,
+            guessed_type,
+        )
+
     file_path = generate_unique_filename(upload_file.filename, UPLOADS_FOLDER)
+    temp_path = f"{file_path}.part-{uuid.uuid4().hex}"
+    total_size = 0
 
     try:
-        # Save file
-        with open(file_path, "wb") as f:
-            content = await upload_file.read()
-            f.write(content)
+        with open(temp_path, "xb") as file:
+            while chunk := await upload_file.read(UPLOAD_CHUNK_SIZE):
+                total_size += len(chunk)
+                if total_size > MAX_UPLOAD_BYTES:
+                    max_mb = MAX_UPLOAD_BYTES // (1024 * 1024)
+                    raise ValueError(f"File exceeds the {max_mb} MB upload limit")
+                file.write(chunk)
+            file.flush()
+            os.fsync(file.fileno())
 
-        logger.info(f"Saved uploaded file to: {file_path}")
+        if total_size == 0:
+            raise ValueError("Cannot upload an empty file")
+
+        os.replace(temp_path, file_path)
+
+        logger.info("Saved uploaded file to {} ({} bytes)", file_path, total_size)
         return file_path
     except Exception as e:
         logger.error(f"Failed to save uploaded file: {e}")
-        # Clean up partial file if it exists
-        if os.path.exists(file_path):
-            os.unlink(file_path)
+        Path(temp_path).unlink(missing_ok=True)
         raise
+    finally:
+        await upload_file.close()
+
+
+def _hash_file(file_path: str) -> str:
+    digest = hashlib.sha256()
+    with open(file_path, "rb") as file:
+        while chunk := file.read(UPLOAD_CHUNK_SIZE):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _uploaded_asset(file_path: str, content_type: str | None = None) -> Asset:
+    path = Path(file_path)
+    return Asset(
+        file_path=str(path),
+        storage_key=path.name,
+        filename=path.name,
+        content_type=content_type or mimetypes.guess_type(path.name)[0],
+        size=path.stat().st_size if path.exists() else None,
+        sha256=_hash_file(str(path)) if path.exists() else None,
+    )
+
+
+def _asset_response(asset: Asset | dict | None, source_id: str) -> AssetModel | None:
+    if not asset:
+        return None
+
+    def value(name: str):
+        result = asset.get(name) if isinstance(asset, dict) else getattr(asset, name, None)
+        return result if isinstance(result, (str, int)) else None
+
+    internal_path = value("file_path")
+    filename = value("filename") or (Path(internal_path).name if internal_path else None)
+    return AssetModel(
+        file_path=filename,
+        url=value("url"),
+        filename=filename,
+        content_type=value("content_type"),
+        size=value("size"),
+        sha256=value("sha256"),
+        download_url=f"/api/sources/{source_id}/download" if internal_path else None,
+    )
+
+
+def _processing_state(stage: str, progress: int, **extra: Any) -> dict[str, Any]:
+    return {
+        "stage": stage,
+        "progress": progress,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        **extra,
+    }
 
 
 def parse_source_form_data(
@@ -187,6 +319,14 @@ async def get_sources(
         # Build ORDER BY clause
         order_clause = f"ORDER BY {sort_by} {sort_order.upper()}"
 
+        from open_notebook.database.tenant_context import get_current_user_id
+
+        uid = get_current_user_id()
+        tenant_clause = "WHERE user_id = $user_id" if uid else ""
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        if uid:
+            params["user_id"] = uid
+
         # Build the query
         if notebook_id:
             # Verify notebook exists first
@@ -196,38 +336,26 @@ async def get_sources(
 
             # Query sources for specific notebook - include command field with FETCH
             query = f"""
-                SELECT id, asset, created, title, updated, topics, command,
+                SELECT id, asset, created, title, updated, topics, command, processing,
                 (SELECT VALUE count() FROM source_insight WHERE source = $parent.id GROUP ALL)[0].count OR 0 AS insights_count,
-                (SELECT VALUE id FROM source_embedding WHERE source = $parent.id LIMIT 1) != [] AS embedded
+                (SELECT VALUE id FROM source_embedding WHERE source = $parent.id AND (stale IS NONE OR stale = false) LIMIT 1) != [] AS embedded
                 FROM (select value in from reference where out=$notebook_id)
+                {tenant_clause}
                 {order_clause}
                 LIMIT $limit START $offset
                 FETCH command
             """
             result = await repo_query(
                 query,
-                {
-                    "notebook_id": ensure_record_id(notebook_id),
-                    "limit": limit,
-                    "offset": offset,
-                },
+                {**params, "notebook_id": ensure_record_id(notebook_id)},
             )
         else:
             # Query all sources - include command field with FETCH.
             # Scoped to the current tenant when present (multi-tenant mode).
-            from open_notebook.database.tenant_context import get_current_user_id
-
-            uid = get_current_user_id()
-            tenant_clause = (
-                "WHERE user_id = $user_id OR user_id IS NONE" if uid else ""
-            )
-            params: dict = {"limit": limit, "offset": offset}
-            if uid:
-                params["user_id"] = uid
             query = f"""
-                SELECT id, asset, created, title, updated, topics, command,
+                SELECT id, asset, created, title, updated, topics, command, processing,
                 (SELECT VALUE count() FROM source_insight WHERE source = $parent.id GROUP ALL)[0].count OR 0 AS insights_count,
-                (SELECT VALUE id FROM source_embedding WHERE source = $parent.id LIMIT 1) != [] AS embedded
+                (SELECT VALUE id FROM source_embedding WHERE source = $parent.id AND (stale IS NONE OR stale = false) LIMIT 1) != [] AS embedded
                 FROM source
                 {tenant_clause}
                 {order_clause}
@@ -243,12 +371,15 @@ async def get_sources(
             command = row.get("command")
             command_id = None
             status = None
-            processing_info = None
+            processing_info = row.get("processing")
+
+            if processing_info:
+                status = processing_info.get("stage")
 
             # Extract status from fetched command object (already resolved by FETCH)
             if command and isinstance(command, dict):
                 command_id = str(command.get("id")) if command.get("id") else None
-                status = command.get("status")
+                status = status or command.get("status")
                 # Extract execution metadata from nested result structure
                 result_data = command.get("result")
                 execution_metadata = (
@@ -256,11 +387,12 @@ async def get_sources(
                     if isinstance(result_data, dict)
                     else {}
                 )
-                processing_info = {
-                    "started_at": execution_metadata.get("started_at"),
-                    "completed_at": execution_metadata.get("completed_at"),
-                    "error": command.get("error_message"),
-                }
+                if not processing_info:
+                    processing_info = {
+                        "started_at": execution_metadata.get("started_at"),
+                        "completed_at": execution_metadata.get("completed_at"),
+                        "error": command.get("error_message"),
+                    }
             elif command:
                 # Command exists but FETCH failed to resolve it (broken reference)
                 command_id = str(command)
@@ -271,14 +403,7 @@ async def get_sources(
                     id=row["id"],
                     title=row.get("title"),
                     topics=row.get("topics") or [],
-                    asset=AssetModel(
-                        file_path=row["asset"].get("file_path")
-                        if row.get("asset")
-                        else None,
-                        url=row["asset"].get("url") if row.get("asset") else None,
-                    )
-                    if row.get("asset")
-                    else None,
+                    asset=_asset_response(row.get("asset"), str(row["id"])),
                     embedded=row.get("embedded", False),
                     embedded_chunks=0,  # Not needed in list view
                     insights_count=row.get("insights_count", 0),
@@ -301,6 +426,7 @@ async def get_sources(
 
 @router.post("/sources", response_model=SourceResponse)
 async def create_source(
+    request: Request,
     form_data: tuple[SourceCreate, Optional[UploadFile]] = Depends(
         parse_source_form_data
     ),
@@ -310,6 +436,7 @@ async def create_source(
 
     # Initialize file_path before try block so exception handlers can reference it
     file_path = None
+    upload_content_type = upload_file.content_type if upload_file else None
 
     try:
         # Verify all specified notebooks exist (backward compatibility support)
@@ -322,8 +449,16 @@ async def create_source(
 
         # Handle file upload if provided
         if upload_file and source_data.type == "upload":
+            _enforce_upload_rate_limit(request)
             try:
                 file_path = await save_uploaded_file(upload_file)
+                saved_path = Path(file_path)
+                if saved_path.exists():
+                    await _enforce_storage_quota(saved_path.stat().st_size)
+            except HTTPException:
+                if file_path:
+                    Path(file_path).unlink(missing_ok=True)
+                raise
             except Exception as e:
                 logger.error(f"File upload failed: {e}")
                 raise HTTPException(
@@ -388,7 +523,9 @@ async def create_source(
             if source_data.type == "link":
                 source_asset = Asset(url=source_data.url)
             elif source_data.type == "upload":
-                source_asset = Asset(file_path=file_path or source_data.file_path)
+                source_asset = _uploaded_asset(
+                    file_path or source_data.file_path or "", upload_content_type
+                )
             else:
                 source_asset = None
 
@@ -396,6 +533,7 @@ async def create_source(
                 title=source_data.title or "Processing...",
                 topics=[],
                 asset=source_asset,
+                processing=_processing_state("queued", 0, queued_at=datetime.now(timezone.utc).isoformat()),
             )
             await source.save()
 
@@ -429,6 +567,9 @@ async def create_source(
                 # Update source with command reference immediately
                 # command_id already includes 'command:' prefix
                 source.command = ensure_record_id(command_id)
+                source.processing = _processing_state(
+                    "queued", 0, root_command_id=command_id
+                )
                 await source.save()
 
                 # Return source with command info
@@ -436,15 +577,15 @@ async def create_source(
                     id=source.id or "",
                     title=source.title,
                     topics=source.topics or [],
-                    asset=None,  # Will be populated after processing
+                    asset=_asset_response(source.asset, source.id or ""),
                     full_text=None,  # Will be populated after processing
                     embedded=False,  # Will be updated after processing
                     embedded_chunks=0,
                     created=str(source.created),
                     updated=str(source.updated),
                     command_id=command_id,
-                    status="new",
-                    processing_info={"async": True, "queued": True},
+                    status="queued",
+                    processing_info=source.processing,
                 )
 
             except Exception as e:
@@ -476,6 +617,14 @@ async def create_source(
                 source = Source(
                     title=source_data.title or "Processing...",
                     topics=[],
+                    asset=(
+                        _uploaded_asset(file_path, upload_content_type)
+                        if file_path
+                        else Asset(url=source_data.url)
+                        if source_data.type == "link"
+                        else None
+                    ),
+                    processing=_processing_state("queued", 0),
                 )
                 await source.save()
 
@@ -537,16 +686,9 @@ async def create_source(
                     id=processed_source.id or "",
                     title=processed_source.title,
                     topics=processed_source.topics or [],
-                    asset=AssetModel(
-                        file_path=processed_source.asset.file_path
-                        if processed_source.asset
-                        else None,
-                        url=processed_source.asset.url
-                        if processed_source.asset
-                        else None,
-                    )
-                    if processed_source.asset
-                    else None,
+                    asset=_asset_response(
+                        processed_source.asset, processed_source.id or ""
+                    ),
                     full_text=processed_source.full_text,
                     embedded=embedded_chunks > 0,
                     embedded_chunks=embedded_chunks,
@@ -650,7 +792,7 @@ async def get_source(source_id: str):
         # Get status information if command exists
         status = None
         processing_info = None
-        if source.command:
+        if source.command or source.processing:
             try:
                 status = await source.get_status()
                 processing_info = await source.get_processing_progress()
@@ -673,12 +815,7 @@ async def get_source(source_id: str):
             id=source.id or "",
             title=source.title,
             topics=source.topics or [],
-            asset=AssetModel(
-                file_path=source.asset.file_path if source.asset else None,
-                url=source.asset.url if source.asset else None,
-            )
-            if source.asset
-            else None,
+            asset=_asset_response(source.asset, source.id or source_id),
             full_text=source.full_text,
             embedded=embedded_chunks > 0,
             embedded_chunks=embedded_chunks,
@@ -740,8 +877,36 @@ async def get_source_status(source_id: str):
         if not source:
             raise HTTPException(status_code=404, detail="Source not found")
 
-        # Check if this is a legacy source (no command)
-        if not source.command:
+        active_stages = {
+            "queued",
+            "extracting",
+            "extracted",
+            "embedding",
+            "transforming",
+        }
+        if source.processing and source.processing.get("stage") in active_stages:
+            updated_at = source.processing.get("updated_at")
+            if isinstance(updated_at, str):
+                try:
+                    updated_at = datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+                except ValueError:
+                    updated_at = None
+            if isinstance(updated_at, datetime):
+                if updated_at.tzinfo is None:
+                    updated_at = updated_at.replace(tzinfo=timezone.utc)
+                stale_after = int(os.getenv("SOURCE_STALLED_SECONDS", "120"))
+                age = (datetime.now(timezone.utc) - updated_at).total_seconds()
+                if age > stale_after:
+                    source.processing = _processing_state(
+                        "stalled",
+                        int(source.processing.get("progress") or 0),
+                        error_code="worker_stalled",
+                        error_message="Processing heartbeat expired; retry is available",
+                    )
+                    await source.save()
+
+        # Check if this is a legacy source (no lifecycle metadata or command)
+        if not source.command and not source.processing:
             return SourceStatusResponse(
                 status=None,
                 message="Legacy source (completed before async processing)",
@@ -755,11 +920,17 @@ async def get_source_status(source_id: str):
             processing_info = await source.get_processing_progress()
 
             # Generate descriptive message based on status
-            if status == "completed":
+            if status in {"completed", "ready"}:
                 message = "Source processing completed successfully"
-            elif status == "failed":
+            elif status in {"failed", "partial", "stalled"}:
                 message = "Source processing failed"
-            elif status == "running":
+            elif status in {
+                "running",
+                "extracting",
+                "extracted",
+                "embedding",
+                "transforming",
+            }:
                 message = "Source processing in progress"
             elif status == "queued":
                 message = "Source processing queued"
@@ -814,12 +985,7 @@ async def update_source(source_id: str, source_update: SourceUpdate):
             id=source.id or "",
             title=source.title,
             topics=source.topics or [],
-            asset=AssetModel(
-                file_path=source.asset.file_path if source.asset else None,
-                url=source.asset.url if source.asset else None,
-            )
-            if source.asset
-            else None,
+            asset=_asset_response(source.asset, source.id or source_id),
             full_text=source.full_text,
             embedded=embedded_chunks > 0,
             embedded_chunks=embedded_chunks,
@@ -934,12 +1100,7 @@ async def retry_source_processing(source_id: str):
                 id=source.id or "",
                 title=source.title,
                 topics=source.topics or [],
-                asset=AssetModel(
-                    file_path=source.asset.file_path if source.asset else None,
-                    url=source.asset.url if source.asset else None,
-                )
-                if source.asset
-                else None,
+                asset=_asset_response(source.asset, source.id or source_id),
                 full_text=source.full_text,
                 embedded=embedded_chunks > 0,
                 embedded_chunks=embedded_chunks,
@@ -1046,6 +1207,7 @@ async def create_source_insight(source_id: str, request: CreateSourceInsightRequ
                 "source_id": source_id,
                 "transformation_id": request.transformation_id,
                 "locale": request.locale,
+                "user_id": get_current_user_id(),
             },
         )
         logger.info(

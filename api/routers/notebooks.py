@@ -59,7 +59,7 @@ async def get_notebooks(
                 count(<-reference.in) as source_count,
                 count(<-artifact.in) as note_count
                 FROM notebook
-                WHERE user_id = $user_id OR user_id IS NONE
+                WHERE user_id = $user_id
                 ORDER BY {validated_order_by}
             """
             result = await repo_query(query, {"user_id": uid})

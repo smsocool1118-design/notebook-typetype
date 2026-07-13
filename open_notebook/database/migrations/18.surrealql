@@ -1,0 +1,12 @@
+-- Repair built-in transformation keys for databases that applied migration 16
+-- before its backfill statements were corrected.
+
+UPDATE transformation SET system_key = "analyze_paper" WHERE name = "Analyze Paper" AND system_key IS NONE;
+UPDATE transformation SET system_key = "key_insights" WHERE name = "Key Insights" AND system_key IS NONE;
+UPDATE transformation SET system_key = "dense_summary" WHERE name = "Dense Summary" AND system_key IS NONE;
+UPDATE transformation SET system_key = "reflections" WHERE name = "Reflections" AND system_key IS NONE;
+UPDATE transformation SET system_key = "table_of_contents" WHERE name = "Table of Contents" AND system_key IS NONE;
+UPDATE transformation SET system_key = "simple_summary" WHERE name = "Simple Summary" AND system_key IS NONE;
+
+UPDATE transformation SET source_locale = "en-US" WHERE source_locale IS NONE OR source_locale = "";
+UPDATE transformation SET translations = {} WHERE translations IS NONE;

@@ -1,13 +1,43 @@
 """Tests for the sources API endpoint."""
 
 import os
+from io import BytesIO
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.datastructures import UploadFile
 
 from open_notebook.config import UPLOADS_FOLDER
 from open_notebook.domain.notebook import Source
+
+
+@pytest.mark.asyncio
+async def test_save_uploaded_file_streams_and_publishes_atomically(tmp_path, monkeypatch):
+    from api.routers import sources
+
+    monkeypatch.setattr(sources, "UPLOADS_FOLDER", str(tmp_path))
+    upload = UploadFile(filename="example.txt", file=BytesIO(b"chunked content"))
+
+    saved = await sources.save_uploaded_file(upload)
+
+    assert Path(saved).read_bytes() == b"chunked content"
+    assert not list(tmp_path.glob("*.part-*"))
+
+
+@pytest.mark.asyncio
+async def test_save_uploaded_file_rejects_oversized_partial_file(tmp_path, monkeypatch):
+    from api.routers import sources
+
+    monkeypatch.setattr(sources, "UPLOADS_FOLDER", str(tmp_path))
+    monkeypatch.setattr(sources, "MAX_UPLOAD_BYTES", 4)
+    upload = UploadFile(filename="large.txt", file=BytesIO(b"too large"))
+
+    with pytest.raises(ValueError, match="upload limit"):
+        await sources.save_uploaded_file(upload)
+
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.fixture

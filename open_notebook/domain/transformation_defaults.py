@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from typing import Any
 
-
 SUPPORTED_TRANSFORMATION_LOCALES = (
     "en-US",
     "en-SG",
@@ -493,9 +492,9 @@ SYSTEM_TRANSFORMATION_TRANSLATIONS: dict[str, dict[str, dict[str, str]]] = {
             ANALYZE_PAPER_PROMPT_ZH_TW,
         ),
         "vi-VN": _localized(
-            "Phan tich bai bao",
-            "Phan tich bai bao",
-            "Phan tich mot bai bao ky thuat/khoa hoc",
+            "Phân tích bài báo",
+            "Phân tích bài báo",
+            "Phân tích một bài báo kỹ thuật/khoa học",
             ANALYZE_PAPER_PROMPT_VI,
         ),
         "pt-BR": _localized("Analisar artigo", "Análise do artigo", "Analisa um artigo técnico/científico"),
@@ -620,9 +619,9 @@ SYSTEM_TRANSFORMATION_TRANSLATIONS: dict[str, dict[str, dict[str, str]]] = {
             KEY_INSIGHTS_PROMPT_ZH_TW,
         ),
         "vi-VN": _localized(
-            "Insight chinh",
-            "Insight chinh",
-            "Trich xuat cac insight quan trong va cac hanh dong co the thuc hien",
+            "Những hiểu biết chính",
+            "Những hiểu biết chính",
+            "Trích xuất các hiểu biết quan trọng và mục có thể hành động",
             KEY_INSIGHTS_PROMPT_VI,
         ),
         "pt-BR": _localized("Principais insights", "Principais insights", "Extrai insights importantes e ações úteis"),
@@ -747,9 +746,9 @@ SYSTEM_TRANSFORMATION_TRANSLATIONS: dict[str, dict[str, dict[str, str]]] = {
             DENSE_SUMMARY_PROMPT_ZH_TW,
         ),
         "vi-VN": _localized(
-            "Tom tat dac",
-            "Tom tat dac",
-            "Tao ban tom tat sau va giau thong tin",
+            "Tóm tắt cô đọng",
+            "Tóm tắt cô đọng",
+            "Tạo bản tóm tắt sâu sắc và giàu thông tin",
             DENSE_SUMMARY_PROMPT_VI,
         ),
         "pt-BR": _localized("Resumo denso", "Resumo denso", "Cria um resumo rico e profundo do conteúdo"),
@@ -874,9 +873,9 @@ SYSTEM_TRANSFORMATION_TRANSLATIONS: dict[str, dict[str, dict[str, str]]] = {
             REFLECTIONS_PROMPT_ZH_TW,
         ),
         "vi-VN": _localized(
-            "Suy ngam",
-            "Cau hoi suy ngam",
-            "Tao cac cau hoi suy ngam de giup kham pha tai lieu sau hon",
+            "Suy ngẫm",
+            "Câu hỏi suy ngẫm",
+            "Tạo các câu hỏi suy ngẫm để khám phá tài liệu sâu hơn",
             REFLECTIONS_PROMPT_VI,
         ),
         "pt-BR": _localized("Reflexões", "Perguntas de reflexão", "Gera perguntas de reflexão para explorar melhor o documento"),
@@ -1001,9 +1000,9 @@ SYSTEM_TRANSFORMATION_TRANSLATIONS: dict[str, dict[str, dict[str, str]]] = {
             TABLE_OF_CONTENTS_PROMPT_ZH_TW,
         ),
         "vi-VN": _localized(
-            "Muc luc",
-            "Muc luc",
-            "Mo ta cac chu de khac nhau trong tai lieu",
+            "Mục lục",
+            "Mục lục",
+            "Mô tả các chủ đề khác nhau trong tài liệu",
             TABLE_OF_CONTENTS_PROMPT_VI,
         ),
         "pt-BR": _localized("Sumário", "Sumário", "Descreve os diferentes tópicos do documento"),
@@ -1128,9 +1127,9 @@ SYSTEM_TRANSFORMATION_TRANSLATIONS: dict[str, dict[str, dict[str, str]]] = {
             SIMPLE_SUMMARY_PROMPT_ZH_TW,
         ),
         "vi-VN": _localized(
-            "Tom tat ngan",
-            "Tom tat ngan",
-            "Tao mot ban tom tat ngan cho noi dung",
+            "Tóm tắt đơn giản",
+            "Tóm tắt đơn giản",
+            "Tạo một bản tóm tắt ngắn cho nội dung",
             SIMPLE_SUMMARY_PROMPT_VI,
         ),
         "pt-BR": _localized("Resumo simples", "Resumo simples", "Gera um pequeno resumo do conteúdo"),
@@ -1243,6 +1242,25 @@ DEFAULT_PROMPT_TRANSLATIONS: dict[str, dict[str, str]] = {
     "zh-TW": {"transformation_instructions": DEFAULT_TRANSFORMATION_PROMPT_ZH_TW},
     "vi-VN": {"transformation_instructions": DEFAULT_TRANSFORMATION_PROMPT_VI},
 }
+
+
+try:
+    from open_notebook.domain.transformation_prompt_translations import (
+        GENERATED_PROMPT_TRANSLATIONS,
+    )
+except ImportError:
+    GENERATED_PROMPT_TRANSLATIONS = {}
+
+for _locale, _prompts in GENERATED_PROMPT_TRANSLATIONS.items():
+    for _system_key, _prompt in _prompts.items():
+        if _system_key == "default_prompt":
+            DEFAULT_PROMPT_TRANSLATIONS.setdefault(_locale, {})[
+                "transformation_instructions"
+            ] = _prompt
+        elif _system_key in SYSTEM_TRANSFORMATION_TRANSLATIONS:
+            SYSTEM_TRANSFORMATION_TRANSLATIONS[_system_key].setdefault(
+                _locale, {}
+            )["prompt"] = _prompt
 
 
 def _copy_locale_entries(

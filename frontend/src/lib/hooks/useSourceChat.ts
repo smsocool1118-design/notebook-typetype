@@ -11,16 +11,18 @@ import {
   SourceChatMessage,
   SourceChatContextIndicator,
   CreateSourceChatSessionRequest,
-  UpdateSourceChatSessionRequest
+  UpdateSourceChatSessionRequest,
+  RetrievalCitation
 } from '@/lib/types/api'
 
 export function useSourceChat(sourceId: string) {
-  const { t } = useTranslation()
+  const { t, language } = useTranslation()
   const queryClient = useQueryClient()
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null)
   const [messages, setMessages] = useState<SourceChatMessage[]>([])
   const [isStreaming, setIsStreaming] = useState(false)
   const [contextIndicators, setContextIndicators] = useState<SourceChatContextIndicator | null>(null)
+  const [citations, setCitations] = useState<RetrievalCitation[]>([])
   const abortControllerRef = useRef<AbortController | null>(null)
 
   // Fetch sessions
@@ -41,6 +43,7 @@ export function useSourceChat(sourceId: string) {
   useEffect(() => {
     if (currentSession?.messages) {
       setMessages(currentSession.messages)
+      setCitations(currentSession.citations || [])
     }
   }, [currentSession])
 
@@ -64,7 +67,7 @@ export function useSourceChat(sourceId: string) {
     },
     onError: (err: unknown) => {
       const error = err as { response?: { data?: { detail?: string } }, message?: string };
-      toast.error(getApiErrorMessage(error.response?.data?.detail || error.message, (key) => t(key), 'apiErrors.failedToCreateSession'))
+      toast.error(getApiErrorMessage(error.response?.data || error.message, (key) => t(key), 'apiErrors.failedToCreateSession'))
     }
   })
 
@@ -79,7 +82,7 @@ export function useSourceChat(sourceId: string) {
     },
     onError: (err: unknown) => {
       const error = err as { response?: { data?: { detail?: string } }, message?: string };
-      toast.error(getApiErrorMessage(error.response?.data?.detail || error.message, (key) => t(key), 'apiErrors.failedToUpdateSession'))
+      toast.error(getApiErrorMessage(error.response?.data || error.message, (key) => t(key), 'apiErrors.failedToUpdateSession'))
     }
   })
 
@@ -97,7 +100,7 @@ export function useSourceChat(sourceId: string) {
     },
     onError: (err: unknown) => {
       const error = err as { response?: { data?: { detail?: string } }, message?: string };
-      toast.error(getApiErrorMessage(error.response?.data?.detail || error.message, (key) => t(key), 'apiErrors.failedToDeleteSession'))
+      toast.error(getApiErrorMessage(error.response?.data || error.message, (key) => t(key), 'apiErrors.failedToDeleteSession'))
     }
   })
 
@@ -116,7 +119,7 @@ export function useSourceChat(sourceId: string) {
       } catch (err: unknown) {
         const error = err as { response?: { data?: { detail?: string } }, message?: string };
         console.error('Failed to create chat session:', error)
-        toast.error(getApiErrorMessage(error.response?.data?.detail || error.message, (key) => t(key), 'apiErrors.failedToCreateSession'))
+        toast.error(getApiErrorMessage(error.response?.data || error.message, (key) => t(key), 'apiErrors.failedToCreateSession'))
         return
       }
     }
@@ -134,7 +137,8 @@ export function useSourceChat(sourceId: string) {
     try {
       const response = await sourceChatApi.sendMessage(sourceId, sessionId, {
         message,
-        model_override: modelOverride
+        model_override: modelOverride,
+        locale: language,
       })
 
       if (!response) {
@@ -144,15 +148,19 @@ export function useSourceChat(sourceId: string) {
       const reader = response.getReader()
       const decoder = new TextDecoder()
       let aiMessage: SourceChatMessage | null = null
+      let sseBuffer = ''
 
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
 
-        const text = decoder.decode(value)
-        const lines = text.split('\n')
+        sseBuffer += decoder.decode(value, { stream: true })
+        const events = sseBuffer.split('\n\n')
+        sseBuffer = events.pop() || ''
 
-        for (const line of lines) {
+        for (const event of events) {
+          const line = event.split('\n').find(part => part.startsWith('data: '))
+          if (!line) continue
           if (line.startsWith('data: ')) {
             try {
               const data = JSON.parse(line.slice(6))
@@ -178,6 +186,8 @@ export function useSourceChat(sourceId: string) {
                 }
               } else if (data.type === 'context_indicators') {
                 setContextIndicators(data.data)
+              } else if (data.type === 'retrieval') {
+                setCitations(data.data?.citations || [])
               } else if (data.type === 'error') {
                 throw new Error(data.message || 'Stream error')
               }
@@ -194,7 +204,7 @@ export function useSourceChat(sourceId: string) {
     } catch (err: unknown) {
       const error = err as { response?: { data?: { detail?: string } }, message?: string };
       console.error('Error sending message:', error)
-      toast.error(getApiErrorMessage(error.response?.data?.detail || error.message, (key) => t(key), 'apiErrors.failedToSendMessage'))
+      toast.error(getApiErrorMessage(error.response?.data || error.message, (key) => t(key), 'apiErrors.failedToSendMessage'))
       // Remove optimistic messages on error
       setMessages(prev => prev.filter(msg => !msg.id.startsWith('temp-')))
     } finally {
@@ -202,7 +212,7 @@ export function useSourceChat(sourceId: string) {
       // Refetch session to get persisted messages
       refetchCurrentSession()
     }
-  }, [sourceId, currentSessionId, refetchCurrentSession, queryClient, t])
+  }, [sourceId, currentSessionId, refetchCurrentSession, queryClient, t, language])
 
   // Cancel streaming
   const cancelStreaming = useCallback(() => {
@@ -216,6 +226,7 @@ export function useSourceChat(sourceId: string) {
   const switchSession = useCallback((sessionId: string) => {
     setCurrentSessionId(sessionId)
     setContextIndicators(null)
+    setCitations([])
   }, [])
 
   // Create session
@@ -241,6 +252,7 @@ export function useSourceChat(sourceId: string) {
     messages,
     isStreaming,
     contextIndicators,
+    citations,
     loadingSessions,
     
     // Actions

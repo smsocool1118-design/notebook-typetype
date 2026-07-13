@@ -317,6 +317,7 @@ async def update_default_models(defaults_data: DefaultModelsResponse):
     """Update default model assignments."""
     try:
         defaults = await DefaultModels.get_instance()
+        previous_embedding_model = defaults.default_embedding_model  # type: ignore[attr-defined]
 
         # Update only provided fields
         if defaults_data.default_chat_model is not None:
@@ -341,6 +342,29 @@ async def update_default_models(defaults_data: DefaultModelsResponse):
             defaults.default_tools_model = defaults_data.default_tools_model  # type: ignore[attr-defined]
 
         await defaults.update()
+
+        current_embedding_model = defaults.default_embedding_model  # type: ignore[attr-defined]
+        if (
+            previous_embedding_model
+            and current_embedding_model
+            and previous_embedding_model != current_embedding_model
+        ):
+            from datetime import datetime, timezone
+
+            from open_notebook.database.repository import repo_query
+
+            await repo_query(
+                "UPDATE source_embedding SET stale = true, "
+                "stale_reason = 'embedding_model_changed', stale_at = $stale_at "
+                "WHERE embedding_model IS NONE OR embedding_model != $model_id",
+                {
+                    "model_id": current_embedding_model,
+                    "stale_at": datetime.now(timezone.utc),
+                },
+            )
+            logger.warning(
+                "Default embedding model changed; existing vectors were marked stale"
+            )
 
         # No cache refresh needed - next access will fetch fresh data from DB
 

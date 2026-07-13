@@ -27,11 +27,38 @@ export const ERROR_MAP: Record<string, string> = {
   "No answer generated": "apiErrors.noAnswerGenerated",
 };
 
+export const ERROR_CODE_MAP: Record<string, string> = {
+  unauthorized: "apiErrors.unauthorized",
+  authentication_failed: "apiErrors.unauthorized",
+  payload_too_large: "apiErrors.fileUploadFailed",
+  configuration_error: "apiErrors.pleaseConfigureModels",
+  rate_limited: "apiErrors.genericError",
+  not_found: "apiErrors.genericError",
+  invalid_input: "apiErrors.genericError",
+  invalid_request: "apiErrors.genericError",
+  validation_failed: "apiErrors.genericError",
+  external_service_error: "apiErrors.genericError",
+  network_error: "apiErrors.genericError",
+  service_unavailable: "apiErrors.genericError",
+  internal_error: "apiErrors.genericError",
+};
+
+function getErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const value = error as {
+    error_code?: string;
+    response?: { data?: { error_code?: string } };
+  };
+  return value.error_code || value.response?.data?.error_code;
+}
+
 /**
  * Translates a backend error message using the ERROR_MAP.
  * If no mapping exists, returns the fallback key or generic error key.
  */
 export function getApiErrorKey(errorOrMessage: unknown, fallbackKey?: string): string {
+  const errorCode = getErrorCode(errorOrMessage);
+  if (errorCode && ERROR_CODE_MAP[errorCode]) return ERROR_CODE_MAP[errorCode];
   const message = formatApiError(errorOrMessage);
   
   if (!message) return fallbackKey || "apiErrors.genericError";
@@ -61,6 +88,11 @@ export function getApiErrorMessage(
   t: (key: string) => string,
   fallbackKey?: string
 ): string {
+  const errorCode = getErrorCode(errorOrMessage);
+  if (errorCode && ERROR_CODE_MAP[errorCode]) {
+    const mapped = ERROR_CODE_MAP[errorCode];
+    return mapped === "apiErrors.genericError" && fallbackKey ? t(fallbackKey) : t(mapped);
+  }
   const message = formatApiError(errorOrMessage);
   if (!message) return fallbackKey ? t(fallbackKey) : t("apiErrors.genericError");
 

@@ -77,6 +77,62 @@ const getStatusConfig = (t: TFunction) => ({
     label: t('sources.statusProcessing'),
     description: t('sources.statusProcessingDesc')
   },
+  extracting: {
+    icon: Loader2,
+    color: 'text-blue-600',
+    bgColor: 'bg-blue-50',
+    borderColor: 'border-blue-200',
+    label: t('sources.statusProcessing'),
+    description: t('sources.statusProcessingDesc')
+  },
+  extracted: {
+    icon: Loader2,
+    color: 'text-blue-600',
+    bgColor: 'bg-blue-50',
+    borderColor: 'border-blue-200',
+    label: t('sources.statusProcessing'),
+    description: t('sources.statusProcessingDesc')
+  },
+  embedding: {
+    icon: Loader2,
+    color: 'text-blue-600',
+    bgColor: 'bg-blue-50',
+    borderColor: 'border-blue-200',
+    label: t('sources.statusProcessing'),
+    description: t('sources.statusProcessingDesc')
+  },
+  transforming: {
+    icon: Loader2,
+    color: 'text-blue-600',
+    bgColor: 'bg-blue-50',
+    borderColor: 'border-blue-200',
+    label: t('sources.statusProcessing'),
+    description: t('sources.statusProcessingDesc')
+  },
+  ready: {
+    icon: CheckCircle,
+    color: 'text-green-600',
+    bgColor: 'bg-green-50',
+    borderColor: 'border-green-200',
+    label: t('sources.statusCompleted'),
+    description: t('sources.statusCompletedDesc')
+  },
+  partial: {
+    icon: AlertTriangle,
+    color: 'text-amber-600',
+    bgColor: 'bg-amber-50',
+    borderColor: 'border-amber-200',
+    label: t('sources.statusFailed'),
+    description: t('sources.statusFailedDesc')
+  },
+  stalled: {
+    icon: AlertTriangle,
+    color: 'text-amber-600',
+    bgColor: 'bg-amber-50',
+    borderColor: 'border-amber-200',
+    label: t('sources.statusFailed'),
+    description: t('sources.statusFailedDesc')
+  },
   completed: {
     icon: CheckCircle,
     color: 'text-green-600',
@@ -95,10 +151,10 @@ const getStatusConfig = (t: TFunction) => ({
   }
 } as const)
 
-type SourceStatus = 'new' | 'queued' | 'running' | 'completed' | 'failed'
+type SourceStatus = 'new' | 'queued' | 'running' | 'extracting' | 'extracted' | 'embedding' | 'transforming' | 'ready' | 'completed' | 'partial' | 'stalled' | 'failed'
 
 function isSourceStatus(status: unknown): status is SourceStatus {
-  return typeof status === 'string' && ['new', 'queued', 'running', 'completed', 'failed'].includes(status)
+  return typeof status === 'string' && ['new', 'queued', 'running', 'extracting', 'extracted', 'embedding', 'transforming', 'ready', 'completed', 'partial', 'stalled', 'failed'].includes(status)
 }
 
 function getSourceType(source: SourceListResponse): 'link' | 'upload' | 'text' {
@@ -140,9 +196,7 @@ function SourceCardImpl({
   // (it renders as a synthetic "new"), so keep polling those until a real status
   // arrives — otherwise such a card would be stuck "processing" forever.
   const shouldFetchStatus =
-    sourceWithStatus.status === 'new' ||
-    sourceWithStatus.status === 'queued' ||
-    sourceWithStatus.status === 'running' ||
+    ['new', 'queued', 'running', 'extracting', 'extracted', 'embedding', 'transforming'].includes(sourceWithStatus.status || '') ||
     (!!sourceWithStatus.command_id && !sourceWithStatus.status) ||
     wasProcessing // Keep polling if we were processing to catch the completion
 
@@ -164,13 +218,13 @@ function SourceCardImpl({
     const currentStatusFromData = statusData?.status || sourceWithStatus.status
 
     // If we're currently processing, mark that we were processing
-    if (currentStatusFromData === 'new' || currentStatusFromData === 'running' || currentStatusFromData === 'queued') {
+    if (['new', 'queued', 'running', 'extracting', 'extracted', 'embedding', 'transforming'].includes(currentStatusFromData || '')) {
       setWasProcessing(true)
     }
 
     // If we were processing and now completed/failed, trigger refresh and stop polling
     if (wasProcessing &&
-        (currentStatusFromData === 'completed' || currentStatusFromData === 'failed')) {
+        (['ready', 'completed', 'partial', 'stalled', 'failed'].includes(currentStatusFromData || ''))) {
       setWasProcessing(false) // Stop polling
 
       if (onRefresh) {
@@ -216,9 +270,9 @@ function SourceCardImpl({
     }
   }
 
-  const isProcessing: boolean = currentStatus === 'new' || currentStatus === 'running' || currentStatus === 'queued'
-  const isFailed: boolean = currentStatus === 'failed'
-  const isCompleted: boolean = currentStatus === 'completed'
+  const isProcessing: boolean = ['new', 'queued', 'running', 'extracting', 'extracted', 'embedding', 'transforming'].includes(currentStatus)
+  const isFailed: boolean = ['failed', 'partial', 'stalled'].includes(currentStatus)
+  const isCompleted: boolean = currentStatus === 'completed' || currentStatus === 'ready'
 
   return (
     <Card

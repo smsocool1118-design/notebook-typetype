@@ -9,11 +9,11 @@ Provides:
 """
 
 import os
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, EmailStr, Field
 from loguru import logger
-from typing import Optional
+from pydantic import BaseModel, EmailStr, Field
 
 from open_notebook.auth.service import (
     create_access_token,
@@ -209,6 +209,10 @@ class UpdateTierRequest(BaseModel):
     tier: str = Field(min_length=1, max_length=40)
 
 
+class ClaimLegacyDataRequest(BaseModel):
+    email: EmailStr
+
+
 def _require_admin(payload: dict) -> None:
     """Ensure the current JWT user is a platform admin."""
     email = (payload.get("email") or "").lower()
@@ -280,3 +284,60 @@ async def my_tier(payload: dict = Depends(_default_user_from_token)):
     except Exception:
         pass
     return {"tier": tier, "available_tiers": available}
+
+
+@router.post("/claim-legacy-data")
+async def claim_legacy_data(
+    req: ClaimLegacyDataRequest,
+    payload: dict = Depends(_default_user_from_token),
+):
+    """Admin-only ownership migration for data created before JWT tenancy."""
+    _ensure_jwt_mode()
+    _require_admin(payload)
+    user = await User.get_by_email(req.email)
+    if not user or not user.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"User {req.email} not found.",
+        )
+
+    owner = str(user.id)
+    tables = (
+        "notebook",
+        "source",
+        "note",
+        "chat_session",
+        "credential",
+        "model",
+        "episode_profile",
+        "speaker_profile",
+        "episode",
+    )
+    claimed: dict[str, int] = {}
+    for table in tables:
+        rows = await repo_query(
+            f"UPDATE {table} SET user_id = $user_id WHERE user_id IS NONE",  # noqa: S608
+            {"user_id": owner},
+        )
+        claimed[table] = len(rows or [])
+
+    rows = await repo_query(
+        "UPDATE transformation SET user_id = $user_id "
+        "WHERE user_id IS NONE AND system_key IS NONE",
+        {"user_id": owner},
+    )
+    claimed["transformation"] = len(rows or [])
+    for table in ("source_embedding", "source_insight"):
+        rows = await repo_query(
+            f"UPDATE {table} SET user_id = $user_id "  # noqa: S608
+            "WHERE user_id IS NONE AND source.user_id = $user_id",
+            {"user_id": owner},
+        )
+        claimed[table] = len(rows or [])
+
+    logger.info(
+        "Admin {} assigned legacy data to {}",
+        payload.get("email"),
+        req.email,
+    )
+    return {"status": "completed", "email": req.email, "claimed": claimed}

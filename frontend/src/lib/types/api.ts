@@ -25,6 +25,11 @@ export interface SourceListResponse {
   asset: {
     file_path?: string
     url?: string
+    filename?: string
+    content_type?: string
+    size?: number
+    sha256?: string
+    download_url?: string
   } | null
   embedded: boolean
   embedded_chunks: number            // ADD: From Python API
@@ -161,6 +166,10 @@ export interface SourceChatContextIndicator {
 export interface SourceChatSessionWithMessages extends SourceChatSession {
   messages: SourceChatMessage[]
   context_indicators?: SourceChatContextIndicator
+  citations?: RetrievalCitation[]
+  source_revisions?: Record<string, string>
+  retrieval_mode?: string | null
+  fallback_reason?: string | null
 }
 
 export interface CreateSourceChatSessionRequest {
@@ -177,10 +186,11 @@ export interface UpdateSourceChatSessionRequest {
 export interface SendMessageRequest {
   message: string
   model_override?: string
+  locale?: string
 }
 
 export interface SourceChatStreamEvent {
-  type: 'user_message' | 'ai_message' | 'context_indicators' | 'complete' | 'error'
+  type: 'user_message' | 'ai_message' | 'context_indicators' | 'retrieval' | 'complete' | 'error'
   content?: string
   data?: unknown
   message?: string
@@ -201,6 +211,10 @@ export interface NotebookChatMessage {
 
 export interface NotebookChatSessionWithMessages extends NotebookChatSession {
   messages: NotebookChatMessage[]
+  citations?: RetrievalCitation[]
+  source_revisions?: Record<string, string>
+  retrieval_mode?: string | null
+  fallback_reason?: string | null
 }
 
 export interface CreateNotebookChatSessionRequest {
@@ -217,11 +231,40 @@ export interface UpdateNotebookChatSessionRequest {
 export interface SendNotebookChatMessageRequest {
   session_id: string
   message: string
-  context: {
+  context?: {
     sources: Array<Record<string, unknown>>
     notes: Array<Record<string, unknown>>
   }
+  context_selection?: {
+    sources: Record<string, string>
+    notes: Record<string, string>
+  }
+  locale?: string
   model_override?: string
+}
+
+export interface RetrievalCitation {
+  citation_id: string
+  source_id: string
+  source_title: string
+  chunk_id?: string | null
+  chunk_index?: number | null
+  page?: number | null
+  char_start?: number | null
+  char_end?: number | null
+  snippet: string
+  relevance: number
+}
+
+export interface NotebookChatExecuteResponse {
+  session_id: string
+  messages: NotebookChatMessage[]
+  citations: RetrievalCitation[]
+  source_revisions: Record<string, string>
+  retrieval_mode: string
+  fallback_reason?: string | null
+  token_count: number
+  char_count: number
 }
 
 export interface BuildContextRequest {

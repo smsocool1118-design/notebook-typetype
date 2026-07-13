@@ -3,12 +3,20 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+import asyncio
+import io
+import json
 import os
+import re
+import time
+import zipfile
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from loguru import logger
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -41,7 +49,18 @@ from api.routers import (
     transformations,
 )
 from api.routers import commands as commands_router
+from open_notebook.ai.models import Model, model_manager
 from open_notebook.database.async_migrate import AsyncMigrationManager
+from open_notebook.database.backup import (
+    create_manual_backup,
+    create_pre_migration_backup,
+    list_backups,
+)
+from open_notebook.database.repository import (
+    close_database_pool,
+    initialize_database_pool,
+    repo_query,
+)
 from open_notebook.exceptions import (
     AuthenticationError,
     ConfigurationError,
@@ -109,6 +128,8 @@ async def lifespan(app: FastAPI):
     # Startup: Security checks
     logger.info("Starting API initialization...")
 
+    await initialize_database_pool()
+
     # Security check: Encryption key
     if not get_secret_from_env("OPEN_NOTEBOOK_ENCRYPTION_KEY"):
         logger.warning(
@@ -126,6 +147,11 @@ async def lifespan(app: FastAPI):
 
         if await migration_manager.needs_migration():
             logger.warning("Database migrations are pending. Running migrations...")
+            backup_path = await create_pre_migration_backup(
+                current_version,
+                migration_manager.latest_version,
+            )
+            logger.info(f"Created pre-migration backup at {backup_path}")
             await migration_manager.run_migration_up()
             new_version = await migration_manager.get_current_version()
             logger.success(
@@ -172,13 +198,24 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Could not load managed model config: {e}")
 
+    from open_notebook.graphs.chat import ensure_chat_graph_ready
+    from open_notebook.graphs.source_chat import ensure_source_chat_graph_ready
+
+    await ensure_chat_graph_ready()
+    await ensure_source_chat_graph_ready()
+
     logger.success("API initialization completed successfully")
 
-    # Yield control to the application
-    yield
+    try:
+        yield
+    finally:
+        from open_notebook.graphs.chat import close_chat_graph
+        from open_notebook.graphs.source_chat import close_source_chat_graph
 
-    # Shutdown: cleanup if needed
-    logger.info("API shutdown complete")
+        await close_source_chat_graph()
+        await close_chat_graph()
+        await close_database_pool()
+        logger.info("API shutdown complete")
 
 
 app = FastAPI(
@@ -189,7 +226,7 @@ app = FastAPI(
 
 if CORS_IS_DEFAULT_WILDCARD:
     logger.warning(
-        "CORS_ORIGINS is not set — API accepts cross-origin requests from any "
+        "CORS_ORIGINS is not set - API accepts cross-origin requests from any "
         "origin (default: '*'). For production deployments, set CORS_ORIGINS to "
         "your frontend origin(s), e.g. "
         "CORS_ORIGINS=https://notebook.example.com"
@@ -202,9 +239,28 @@ else:
 #   password:          legacy deployment password (OPEN_NOTEBOOK_PASSWORD)
 #   jwt:               multi-tenant cloud-service mode (email+password → JWT)
 _auth_mode = get_auth_mode()
+if _auth_mode in {"password", "jwt"} and "*" in CORS_ALLOWED_ORIGINS:
+    if _cors_origins_raw == "*":
+        raise RuntimeError(
+            "CORS_ORIGINS='*' is not allowed when authentication is enabled"
+        )
+    frontend_origin = os.getenv("FRONTEND_URL", "http://127.0.0.1:3000").rstrip("/")
+    CORS_ALLOWED_ORIGINS = [
+        frontend_origin,
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
+    CORS_ALLOWED_ORIGINS = list(dict.fromkeys(CORS_ALLOWED_ORIGINS))
+    CORS_IS_DEFAULT_WILDCARD = False
+    logger.warning(
+        "Authentication is enabled and CORS_ORIGINS is unset; restricting "
+        f"cross-origin access to {CORS_ALLOWED_ORIGINS}"
+    )
 _auth_excluded_paths = [
     "/",
     "/health",
+    "/health/live",
+    "/health/ready",
     "/docs",
     "/openapi.json",
     "/redoc",
@@ -252,6 +308,14 @@ app.add_middleware(
 
 # Custom exception handler to ensure CORS headers are included in error responses
 # This helps when errors occur before the CORS middleware can process them
+def _error_content(error_code: str, detail: object, **params: object) -> dict:
+    return {
+        "detail": str(detail),
+        "error_code": error_code,
+        "params": params,
+    }
+
+
 @app.exception_handler(StarletteHTTPException)
 async def custom_http_exception_handler(request: Request, exc: StarletteHTTPException):
     """
@@ -262,9 +326,28 @@ async def custom_http_exception_handler(request: Request, exc: StarletteHTTPExce
     FastAPI, this handler won't be called. In that case, configure your reverse proxy
     to add CORS headers to error responses.
     """
+    status_codes = {
+        400: "invalid_request",
+        401: "unauthorized",
+        403: "forbidden",
+        404: "not_found",
+        409: "conflict",
+        413: "payload_too_large",
+        422: "validation_failed",
+        429: "rate_limited",
+        500: "internal_error",
+        502: "external_service_error",
+        503: "service_unavailable",
+    }
+    if isinstance(exc.detail, dict) and exc.detail.get("error_code"):
+        content = exc.detail
+    else:
+        content = _error_content(
+            status_codes.get(exc.status_code, f"http_{exc.status_code}"), exc.detail
+        )
     return JSONResponse(
         status_code=exc.status_code,
-        content={"detail": exc.detail},
+        content=content,
         headers={**(exc.headers or {}), **_cors_headers(request)},
     )
 
@@ -273,7 +356,7 @@ async def custom_http_exception_handler(request: Request, exc: StarletteHTTPExce
 async def not_found_error_handler(request: Request, exc: NotFoundError):
     return JSONResponse(
         status_code=404,
-        content={"detail": str(exc)},
+        content=_error_content("not_found", exc),
         headers=_cors_headers(request),
     )
 
@@ -282,7 +365,7 @@ async def not_found_error_handler(request: Request, exc: NotFoundError):
 async def invalid_input_error_handler(request: Request, exc: InvalidInputError):
     return JSONResponse(
         status_code=400,
-        content={"detail": str(exc)},
+        content=_error_content("invalid_input", exc),
         headers=_cors_headers(request),
     )
 
@@ -291,7 +374,7 @@ async def invalid_input_error_handler(request: Request, exc: InvalidInputError):
 async def authentication_error_handler(request: Request, exc: AuthenticationError):
     return JSONResponse(
         status_code=401,
-        content={"detail": str(exc)},
+        content=_error_content("authentication_failed", exc),
         headers=_cors_headers(request),
     )
 
@@ -300,7 +383,7 @@ async def authentication_error_handler(request: Request, exc: AuthenticationErro
 async def rate_limit_error_handler(request: Request, exc: RateLimitError):
     return JSONResponse(
         status_code=429,
-        content={"detail": str(exc)},
+        content=_error_content("rate_limited", exc),
         headers=_cors_headers(request),
     )
 
@@ -309,7 +392,7 @@ async def rate_limit_error_handler(request: Request, exc: RateLimitError):
 async def configuration_error_handler(request: Request, exc: ConfigurationError):
     return JSONResponse(
         status_code=422,
-        content={"detail": str(exc)},
+        content=_error_content("configuration_error", exc),
         headers=_cors_headers(request),
     )
 
@@ -318,7 +401,7 @@ async def configuration_error_handler(request: Request, exc: ConfigurationError)
 async def network_error_handler(request: Request, exc: NetworkError):
     return JSONResponse(
         status_code=502,
-        content={"detail": str(exc)},
+        content=_error_content("network_error", exc),
         headers=_cors_headers(request),
     )
 
@@ -327,7 +410,7 @@ async def network_error_handler(request: Request, exc: NetworkError):
 async def external_service_error_handler(request: Request, exc: ExternalServiceError):
     return JSONResponse(
         status_code=502,
-        content={"detail": str(exc)},
+        content=_error_content("external_service_error", exc),
         headers=_cors_headers(request),
     )
 
@@ -336,7 +419,7 @@ async def external_service_error_handler(request: Request, exc: ExternalServiceE
 async def open_notebook_error_handler(request: Request, exc: OpenNotebookError):
     return JSONResponse(
         status_code=500,
-        content={"detail": str(exc)},
+        content=_error_content("internal_error", exc),
         headers=_cors_headers(request),
     )
 
@@ -367,6 +450,68 @@ app.include_router(credentials.router, prefix="/api", tags=["credentials"])
 app.include_router(languages.router, prefix="/api", tags=["languages"])
 
 
+_model_health_cache: dict = {"checked_at": 0.0, "value": None}
+
+
+async def _get_model_health() -> dict:
+    now = time.monotonic()
+    cached = _model_health_cache.get("value")
+    if cached and now - float(_model_health_cache["checked_at"]) < 30:
+        return cached
+
+    defaults = await model_manager.get_defaults()
+    slots = {
+        "chat": defaults.default_chat_model,
+        "large_context": defaults.large_context_model,
+        "embedding": defaults.default_embedding_model,
+        "speech_to_text": defaults.default_speech_to_text_model,
+        "text_to_speech": defaults.default_text_to_speech_model,
+    }
+    checked_at = datetime.now(timezone.utc).isoformat()
+    details: dict[str, dict] = {}
+    for slot, model_id in slots.items():
+        if not model_id:
+            details[slot] = {
+                "status": "not_configured",
+                "model_id": None,
+                "last_checked_at": checked_at,
+                "fault": "default_model_missing",
+            }
+            continue
+        try:
+            model = await Model.get(str(model_id))
+            details[slot] = {
+                "status": "ready",
+                "model_id": str(model_id),
+                "name": model.name,
+                "provider": model.provider,
+                "last_checked_at": checked_at,
+                "fault": None,
+            }
+        except Exception as exc:
+            details[slot] = {
+                "status": "unavailable",
+                "model_id": str(model_id),
+                "last_checked_at": checked_at,
+                "fault": type(exc).__name__,
+            }
+
+    required_ready = all(
+        details[slot]["status"] == "ready" for slot in ("chat", "embedding")
+    )
+    value = {
+        "status": "ready" if required_ready else "degraded",
+        "configured": {
+            slot: detail["status"] == "ready" for slot, detail in details.items()
+        },
+        "details": details,
+        "last_checked_at": checked_at,
+        "cache_ttl_seconds": 30,
+    }
+    _model_health_cache.update({"checked_at": now, "value": value})
+    return value
+
+
 @app.get("/")
 async def root():
     return {"message": "Open Notebook API is running"}
@@ -374,4 +519,139 @@ async def root():
 
 @app.get("/health")
 async def health():
-    return {"status": "healthy"}
+    """Backward-compatible readiness endpoint."""
+    return await readiness()
+
+
+@app.get("/health/live")
+async def liveness():
+    return {"status": "alive"}
+
+
+async def _system_status() -> dict:
+    database = {"status": "unavailable"}
+    migrations = {"status": "unknown"}
+    worker = {"status": "unavailable", "heartbeat_at": None}
+    models = {"status": "degraded", "configured": {}}
+
+    try:
+        await asyncio.wait_for(repo_query("RETURN true"), timeout=2)
+        database = {"status": "ready"}
+
+        manager = AsyncMigrationManager()
+        current = await manager.get_current_version()
+        migrations = {
+            "status": "ready" if current == manager.latest_version else "pending",
+            "current": current,
+            "latest": manager.latest_version,
+        }
+
+        heartbeat_rows = await repo_query("SELECT * FROM system_runtime:worker")
+        if heartbeat_rows:
+            heartbeat_at = heartbeat_rows[0].get("heartbeat_at")
+            parsed = heartbeat_at
+            if isinstance(parsed, str):
+                parsed = datetime.fromisoformat(parsed.replace("Z", "+00:00"))
+            age = (
+                (datetime.now(timezone.utc) - parsed).total_seconds()
+                if isinstance(parsed, datetime)
+                else None
+            )
+            worker = {
+                "status": "ready" if age is not None and age <= 15 else "stale",
+                "heartbeat_at": str(heartbeat_at),
+                "age_seconds": round(age, 1) if age is not None else None,
+            }
+
+        models = await _get_model_health()
+    except Exception as exc:
+        database = {"status": "unavailable", "error": type(exc).__name__}
+
+    ready = all(
+        component.get("status") == "ready"
+        for component in (database, migrations, worker)
+    )
+    return {
+        "status": "ready" if ready else "degraded",
+        "database": database,
+        "migrations": migrations,
+        "worker": worker,
+        "models": models,
+    }
+
+
+@app.get("/health/ready")
+async def readiness():
+    return await _system_status()
+
+
+@app.get("/api/system/status")
+async def system_status():
+    return await _system_status()
+
+
+@app.get("/api/system/backups")
+async def system_backups():
+    return {"backups": list_backups()}
+
+
+@app.post("/api/system/backups")
+async def create_system_backup():
+    backup_path = await create_manual_backup()
+    return {"status": "completed", "backup_id": backup_path.name}
+
+
+def _redact_diagnostic_text(value: str) -> str:
+    patterns = (
+        (r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s\"']+", r"\1[REDACTED]"),
+        (r"(?i)(api[_-]?key\s*[:=]\s*)[^\s\"']+", r"\1[REDACTED]"),
+        (r"\bsk-[A-Za-z0-9_-]{12,}\b", "[REDACTED_API_KEY]"),
+    )
+    for pattern, replacement in patterns:
+        value = re.sub(pattern, replacement, value)
+    return value
+
+
+@app.get("/api/system/diagnostics")
+async def system_diagnostics():
+    """Return a secret-scrubbed support bundle without user document data."""
+    status = await _system_status()
+    payload = io.BytesIO()
+    with zipfile.ZipFile(payload, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(
+            "system-status.json",
+            json.dumps(status, ensure_ascii=True, indent=2, default=str),
+        )
+        archive.writestr(
+            "environment.json",
+            json.dumps(
+                {
+                    "auth_mode": get_auth_mode(),
+                    "surreal_endpoint": re.sub(
+                        r"//[^/@]+@", "//[REDACTED]@", os.getenv("SURREAL_URL", "")
+                    ),
+                    "generated_at": datetime.now(timezone.utc).isoformat(),
+                },
+                ensure_ascii=True,
+                indent=2,
+            ),
+        )
+        log_root = Path(__file__).resolve().parent.parent / "logs"
+        for log_path in sorted(log_root.glob("*.log")):
+            try:
+                lines = log_path.read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines()[-200:]
+                archive.writestr(
+                    f"logs/{log_path.name}",
+                    _redact_diagnostic_text("\n".join(lines)),
+                )
+            except OSError:
+                continue
+    return Response(
+        payload.getvalue(),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": "attachment; filename=open-notebook-diagnostics.zip"
+        },
+    )

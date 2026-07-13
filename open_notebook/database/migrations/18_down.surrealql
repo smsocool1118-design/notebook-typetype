@@ -1,0 +1,1 @@
+UPDATE transformation SET system_key = NONE WHERE system_key IN ["analyze_paper", "key_insights", "dense_summary", "reflections", "table_of_contents", "simple_summary"];

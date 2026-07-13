@@ -7,6 +7,10 @@ const nextConfig: NextConfig = {
   // Local dev can be opened through either hostname.
   allowedDevOrigins: ["localhost", "127.0.0.1"],
 
+  turbopack: {
+    root: process.cwd(),
+  },
+
   // Experimental features
   // Type assertion needed: proxyClientMaxBodySize is valid in Next.js 15 but types lag behind
   experimental: {

@@ -117,7 +117,15 @@ class ContextBuilder:
 
             # Build context based on parameters
             if self.source_id:
-                await self._add_source_context(self.source_id)
+                source_inclusion = "full content"
+                if self.include_insights:
+                    source_inclusion = "full content insights"
+                if (
+                    self.context_config.sources
+                    and self.source_id in self.context_config.sources
+                ):
+                    source_inclusion = self.context_config.sources[self.source_id]
+                await self._add_source_context(self.source_id, source_inclusion)
 
             if self.notebook_id:
                 await self._add_notebook_context(self.notebook_id)

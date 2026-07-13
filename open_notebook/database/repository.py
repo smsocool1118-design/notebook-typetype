@@ -1,3 +1,4 @@
+import asyncio
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -7,6 +8,96 @@ from loguru import logger
 from surrealdb import AsyncSurreal, RecordID  # type: ignore
 
 T = TypeVar("T", Dict[str, Any], List[Dict[str, Any]])
+
+
+class DatabaseConnectionPool:
+    """Small process-local pool of authenticated SurrealDB WebSockets."""
+
+    def __init__(self) -> None:
+        self.max_size = max(1, int(os.getenv("SURREAL_POOL_SIZE", "4")))
+        self._queue: asyncio.Queue[AsyncSurreal] | None = None
+        self._create_lock: asyncio.Lock | None = None
+        self._connections: set[AsyncSurreal] = set()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._closing = False
+
+    def _ensure_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        if self._loop is loop:
+            return
+        # A process normally owns one event loop. Reinitializing here keeps
+        # CLI commands and isolated async tests safe when they create another.
+        self._loop = loop
+        self._queue = asyncio.Queue()
+        self._create_lock = asyncio.Lock()
+        self._connections = set()
+        self._closing = False
+
+    async def _create_connection(self) -> AsyncSurreal:
+        db = AsyncSurreal(get_database_url())
+        try:
+            await db.signin(
+                {
+                    "username": os.environ.get("SURREAL_USER"),
+                    "password": get_database_password(),
+                }
+            )
+            await db.use(
+                os.environ.get("SURREAL_NAMESPACE"),
+                os.environ.get("SURREAL_DATABASE"),
+            )
+            self._connections.add(db)
+            return db
+        except Exception:
+            await db.close()
+            raise
+
+    async def acquire(self) -> AsyncSurreal:
+        self._ensure_loop()
+        assert self._queue is not None
+        assert self._create_lock is not None
+
+        try:
+            return self._queue.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+
+        async with self._create_lock:
+            try:
+                return self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                if len(self._connections) < self.max_size:
+                    return await self._create_connection()
+
+        return await self._queue.get()
+
+    async def release(self, db: AsyncSurreal, *, broken: bool = False) -> None:
+        self._ensure_loop()
+        assert self._queue is not None
+        if broken or self._closing:
+            self._connections.discard(db)
+            try:
+                await db.close()
+            except Exception:
+                pass
+            return
+        await self._queue.put(db)
+
+    async def close(self) -> None:
+        self._ensure_loop()
+        self._closing = True
+        connections = list(self._connections)
+        self._connections.clear()
+        for db in connections:
+            try:
+                await db.close()
+            except Exception:
+                pass
+        self._queue = asyncio.Queue()
+        self._closing = False
+
+
+_database_pool = DatabaseConnectionPool()
 
 
 def get_database_url():
@@ -46,20 +137,26 @@ def ensure_record_id(value: Union[str, RecordID]) -> RecordID:
 
 @asynccontextmanager
 async def db_connection():
-    db = AsyncSurreal(get_database_url())
-    await db.signin(
-        {
-            "username": os.environ.get("SURREAL_USER"),
-            "password": get_database_password(),
-        }
-    )
-    await db.use(
-        os.environ.get("SURREAL_NAMESPACE"), os.environ.get("SURREAL_DATABASE")
-    )
+    db = await _database_pool.acquire()
     try:
         yield db
+    except BaseException:
+        await _database_pool.release(db, broken=True)
+        raise
     finally:
-        await db.close()
+        if db in _database_pool._connections:
+            await _database_pool.release(db)
+
+
+async def initialize_database_pool() -> None:
+    """Open the first connection during application startup."""
+    db = await _database_pool.acquire()
+    await _database_pool.release(db)
+
+
+async def close_database_pool() -> None:
+    """Close all process-local database connections."""
+    await _database_pool.close()
 
 
 async def repo_query(

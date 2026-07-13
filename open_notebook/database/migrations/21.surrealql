@@ -1,0 +1,5 @@
+-- Track vectors that must be rebuilt after the embedding model changes.
+DEFINE FIELD IF NOT EXISTS stale ON source_embedding TYPE option<bool>;
+DEFINE FIELD IF NOT EXISTS stale_reason ON source_embedding TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS stale_at ON source_embedding TYPE option<datetime>;
+UPDATE source_embedding SET stale = false WHERE stale IS NONE;

@@ -115,12 +115,7 @@ class EpisodeProfile(ObjectModel):
     @classmethod
     async def get_by_name(cls, name: str) -> Optional["EpisodeProfile"]:
         """Get episode profile by name"""
-        result = await repo_query(
-            "SELECT * FROM episode_profile WHERE name = $name", {"name": name}
-        )
-        if result:
-            return cls(**result[0])
-        return None
+        return next((profile for profile in await cls.get_all() if profile.name == name), None)
 
 
 class SpeakerProfile(ObjectModel):
@@ -191,12 +186,7 @@ class SpeakerProfile(ObjectModel):
     @classmethod
     async def get_by_name(cls, name: str) -> Optional["SpeakerProfile"]:
         """Get speaker profile by name"""
-        result = await repo_query(
-            "SELECT * FROM speaker_profile WHERE name = $name", {"name": name}
-        )
-        if result:
-            return cls(**result[0])
-        return None
+        return next((profile for profile in await cls.get_all() if profile.name == name), None)
 
 
 class PodcastEpisode(ObjectModel):

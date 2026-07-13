@@ -1,0 +1,3 @@
+REMOVE FIELD IF EXISTS stale_at ON source_embedding;
+REMOVE FIELD IF EXISTS stale_reason ON source_embedding;
+REMOVE FIELD IF EXISTS stale ON source_embedding;

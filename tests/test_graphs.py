@@ -152,6 +152,39 @@ class TestTransformationGraph:
         assert hasattr(transformation_graph, "invoke")
         assert hasattr(transformation_graph, "ainvoke")
 
+    @pytest.mark.asyncio
+    async def test_source_chat_uses_server_retrieval_context(self):
+        """Source chat should use the server-built context without truncating it."""
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        from open_notebook.graphs.source_chat import call_model_with_source_context
+
+        class FakeModel:
+            async def ainvoke(self, payload):
+                return AIMessage(content="ok")
+
+        async def fake_provision_langchain_model(*args, **kwargs):
+            return FakeModel()
+
+        source = {"id": "source:123", "title": "Test Source"}
+        with patch(
+            "open_notebook.graphs.source_chat.provision_langchain_model",
+            side_effect=fake_provision_langchain_model,
+        ):
+            result = await call_model_with_source_context(
+                {
+                    "messages": [HumanMessage(content="Summarize this source.")],
+                    "source_id": "source:123",
+                    "source": source,
+                    "context": "Important content near the end of the document",
+                    "model_override": None,
+                },
+                {},
+            )
+
+        assert "near the end" in result["context"]
+        assert result["context_indicators"]["sources"] == ["source:123"]
+
 
 # ============================================================================
 # TEST SUITE 4: Source Graph - Title Preservation
@@ -276,6 +309,54 @@ class TestSaveSourceTitlePreservation:
 
         assert mock_source.title == "Extracted Title"
         mock_source.save.assert_awaited_once()
+
+
+class TestContentProcessFallbacks:
+    """Test source graph text extraction fallbacks."""
+
+    @pytest.mark.asyncio
+    @patch("open_notebook.graphs.source.extract_content")
+    @patch("open_notebook.graphs.source.ModelManager.get_defaults", new_callable=AsyncMock)
+    async def test_non_utf8_txt_uses_local_fallback(
+        self, mock_get_defaults, mock_extract_content, tmp_path
+    ):
+        """GB18030/GBK text files should still be ingested when UTF-8 decoding fails."""
+        from open_notebook.graphs.source import content_process
+
+        mock_get_defaults.side_effect = Exception("skip model lookup")
+        mock_extract_content.side_effect = Exception(
+            "An error occurred: 'utf-8' codec can't decode byte 0xa1 in position 0"
+        )
+
+        file_path = tmp_path / "liuyao.txt"
+        expected_text = "六爻多重取象\n用于测试文本编码回退。"
+        file_path.write_bytes(expected_text.encode("gb18030"))
+
+        result = await content_process(
+            {
+                "content_state": {
+                    "file_path": str(file_path),
+                    "delete_source": False,
+                }
+            }
+        )
+
+        processed_state = result["content_state"]
+        assert processed_state.content == expected_text
+        assert processed_state.metadata["encoding"] == "gb18030"
+        assert processed_state.title == "liuyao"
+
+
+def test_long_transformation_content_is_split_with_overlap(monkeypatch):
+    from open_notebook.graphs.source import _transformation_chunks
+
+    monkeypatch.setenv("TRANSFORMATION_CHUNK_CHARS", "1000")
+    content = "x" * 2500
+    chunks = _transformation_chunks(content)
+
+    assert len(chunks) == 3
+    assert all(len(chunk) <= 1000 for chunk in chunks)
+    assert "".join([chunks[0][:-100], chunks[1][:-100], chunks[2]]) == content
 
 
 if __name__ == "__main__":

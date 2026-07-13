@@ -1,0 +1,19 @@
+-- Tighten JWT tenant isolation. Legacy ownerless rows remain available in
+-- single-user mode, but are hidden in JWT mode until explicitly claimed.
+
+DEFINE FIELD IF NOT EXISTS user_id ON transformation TYPE option<string>;
+DEFINE INDEX IF NOT EXISTS idx_transformation_user ON transformation FIELDS user_id;
+
+DEFINE FIELD IF NOT EXISTS user_id ON source_embedding TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS user_id ON source_insight TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS user_id ON credential TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS user_id ON model TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS user_id ON episode_profile TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS user_id ON speaker_profile TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS user_id ON episode TYPE option<string>;
+
+DEFINE INDEX IF NOT EXISTS idx_source_embedding_user ON source_embedding FIELDS user_id;
+DEFINE INDEX IF NOT EXISTS idx_source_insight_user ON source_insight FIELDS user_id;
+DEFINE INDEX IF NOT EXISTS idx_credential_user ON credential FIELDS user_id;
+DEFINE INDEX IF NOT EXISTS idx_model_user ON model FIELDS user_id;
+DEFINE INDEX IF NOT EXISTS idx_episode_user ON episode FIELDS user_id;

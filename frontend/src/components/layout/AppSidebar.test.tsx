@@ -3,6 +3,7 @@ import { render, screen, fireEvent } from '@testing-library/react'
 import { describe, it, expect, vi } from 'vitest'
 import { AppSidebar } from './AppSidebar'
 import { useSidebarStore } from '@/lib/stores/sidebar-store'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 
 // Mock Tooltip components to avoid Radix UI async issues in tests
 vi.mock('@/components/ui/tooltip', () => ({
@@ -13,8 +14,19 @@ vi.mock('@/components/ui/tooltip', () => ({
 }))
 
 describe('AppSidebar', () => {
+  const renderSidebar = () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    return render(
+      <QueryClientProvider client={queryClient}>
+        <AppSidebar />
+      </QueryClientProvider>,
+    )
+  }
+
   it('renders correctly when expanded', () => {
-    render(<AppSidebar />)
+    renderSidebar()
 
     // With mocked t() returning keys, check for translation key strings
     expect(screen.getByText('common.appName')).toBeDefined()
@@ -29,7 +41,7 @@ describe('AppSidebar', () => {
       toggleCollapse,
     } as any)
 
-    render(<AppSidebar />)
+    renderSidebar()
 
     fireEvent.click(screen.getByTestId('sidebar-toggle'))
 
@@ -42,7 +54,7 @@ describe('AppSidebar', () => {
       toggleCollapse: vi.fn(),
     } as any)
 
-    render(<AppSidebar />)
+    renderSidebar()
 
     // In collapsed mode, app name shouldn't be visible (as text)
     expect(screen.queryByText('common.appName')).toBeNull()

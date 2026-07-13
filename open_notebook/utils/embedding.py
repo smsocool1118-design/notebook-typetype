@@ -172,6 +172,16 @@ async def generate_embeddings(
     total_batches = (len(texts) + EMBEDDING_BATCH_SIZE - 1) // EMBEDDING_BATCH_SIZE
 
     for batch_idx in range(total_batches):
+        if command_id and command_id != "unknown":
+            from open_notebook.database.repository import ensure_record_id, repo_query
+
+            command_rows = await repo_query(
+                "SELECT VALUE context.cancel_requested FROM $id",
+                {"id": ensure_record_id(command_id)},
+            )
+            if command_rows and command_rows[0] is True:
+                raise RuntimeError("Embedding cancelled by user")
+
         start = batch_idx * EMBEDDING_BATCH_SIZE
         end = start + EMBEDDING_BATCH_SIZE
         batch = texts[start:end]

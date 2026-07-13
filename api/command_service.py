@@ -3,6 +3,9 @@ from typing import Any, Dict, List, Optional
 from loguru import logger
 from surreal_commands import get_command_status, submit_command
 
+from open_notebook.database.repository import ensure_record_id, repo_query
+from open_notebook.database.tenant_context import get_current_user_id
+
 
 class CommandService:
     """Generic service layer for command operations"""
@@ -25,6 +28,9 @@ class CommandService:
                 raise ValueError("Command modules not available")
 
             # surreal-commands expects: submit_command(app_name, command_name, args)
+            tenant_user_id = get_current_user_id()
+            if tenant_user_id and "user_id" not in command_args:
+                command_args = {**command_args, "user_id": tenant_user_id}
             cmd_id = submit_command(
                 module_name,  # This is actually the app name (e.g., "open_notebook")
                 command_name,  # Command name (e.g., "process_text")
@@ -75,18 +81,46 @@ class CommandService:
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
         """List command jobs with optional filtering"""
-        # This will be implemented with proper SurrealDB queries
-        # For now, return empty list as this is foundation phase
-        return []
+        conditions: list[str] = []
+        params: Dict[str, Any] = {"limit": max(1, min(limit, 200))}
+        if module_filter:
+            conditions.append("app = $module_filter")
+            params["module_filter"] = module_filter
+        if command_filter:
+            conditions.append("name = $command_filter")
+            params["command_filter"] = command_filter
+        if status_filter:
+            conditions.append("status = $status_filter")
+            params["status_filter"] = status_filter
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        return await repo_query(
+            f"SELECT * FROM command {where} LIMIT $limit",  # noqa: S608
+            params,
+        )
 
     @staticmethod
     async def cancel_command_job(job_id: str) -> bool:
-        """Cancel a running command job"""
+        """Cancel queued work or request cooperative cancellation for active work."""
         try:
-            # Implementation depends on surreal-commands cancellation support
-            # For now, just log the attempt
-            logger.info(f"Attempting to cancel job: {job_id}")
-            return True
+            command_id = ensure_record_id(job_id)
+            rows = await repo_query("SELECT * FROM $id", {"id": command_id})
+            if not rows:
+                return False
+            status = rows[0].get("status")
+            if status == "new":
+                await repo_query(
+                    "UPDATE $id SET status = 'cancelled', "
+                    "error_message = 'Cancelled by user'",
+                    {"id": command_id},
+                )
+                return True
+            if status == "running":
+                await repo_query(
+                    "UPDATE $id SET context.cancel_requested = true",
+                    {"id": command_id},
+                )
+                return True
+            return status in {"cancelled", "canceled"}
         except Exception as e:
             logger.error(f"Failed to cancel command job: {e}")
             raise

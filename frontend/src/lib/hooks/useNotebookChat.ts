@@ -12,7 +12,8 @@ import {
   CreateNotebookChatSessionRequest,
   UpdateNotebookChatSessionRequest,
   SourceListResponse,
-  NoteResponse
+  NoteResponse,
+  RetrievalCitation
 } from '@/lib/types/api'
 import { ContextSelections } from '@/app/(dashboard)/notebooks/[id]/page'
 
@@ -31,6 +32,7 @@ export function useNotebookChat({ notebookId, sources, notes, contextSelections 
   const [isSending, setIsSending] = useState(false)
   const [tokenCount, setTokenCount] = useState<number>(0)
   const [charCount, setCharCount] = useState<number>(0)
+  const [citations, setCitations] = useState<RetrievalCitation[]>([])
   // Pending model override for when user changes model before a session exists
   const [pendingModelOverride, setPendingModelOverride] = useState<string | null>(null)
 
@@ -59,6 +61,7 @@ export function useNotebookChat({ notebookId, sources, notes, contextSelections 
   useEffect(() => {
     if (currentSession?.messages) {
       setMessages(currentSession.messages)
+      setCitations(currentSession.citations || [])
     }
   }, [currentSession])
 
@@ -84,7 +87,7 @@ export function useNotebookChat({ notebookId, sources, notes, contextSelections 
     },
     onError: (err: unknown) => {
       const error = err as { response?: { data?: { detail?: string } }, message?: string };
-      toast.error(getApiErrorMessage(error.response?.data?.detail || error.message, (key) => t(key), 'apiErrors.failedToCreateSession'))
+      toast.error(getApiErrorMessage(error.response?.data || error.message, (key) => t(key), 'apiErrors.failedToCreateSession'))
     }
   })
 
@@ -105,7 +108,7 @@ export function useNotebookChat({ notebookId, sources, notes, contextSelections 
     },
     onError: (err: unknown) => {
       const error = err as { response?: { data?: { detail?: string } }, message?: string };
-      toast.error(getApiErrorMessage(error.response?.data?.detail || error.message, (key) => t(key), 'apiErrors.failedToUpdateSession'))
+      toast.error(getApiErrorMessage(error.response?.data || error.message, (key) => t(key), 'apiErrors.failedToUpdateSession'))
     }
   })
 
@@ -125,11 +128,12 @@ export function useNotebookChat({ notebookId, sources, notes, contextSelections 
     },
     onError: (err: unknown) => {
       const error = err as { response?: { data?: { detail?: string } }, message?: string };
-      toast.error(getApiErrorMessage(error.response?.data?.detail || error.message, (key) => t(key), 'apiErrors.failedToDeleteSession'))
+      toast.error(getApiErrorMessage(error.response?.data || error.message, (key) => t(key), 'apiErrors.failedToDeleteSession'))
     }
   })
 
-  // Build context from sources and notes based on user selections
+  // Send only selection metadata. The API retrieves document passages so full
+  // source text never travels through the browser.
   const buildContext = useCallback(async () => {
     // Build context_config mapping IDs to selection modes
     const context_config: { sources: Record<string, string>, notes: Record<string, string> } = {
@@ -159,18 +163,8 @@ export function useNotebookChat({ notebookId, sources, notes, contextSelections 
       }
     })
 
-    // Call API to build context with actual content
-    const response = await chatApi.buildContext({
-      notebook_id: notebookId,
-      context_config
-    })
-
-    // Store token and char counts
-    setTokenCount(response.token_count)
-    setCharCount(response.char_count)
-
-    return response.context
-  }, [notebookId, sources, notes, contextSelections])
+    return context_config
+  }, [sources, notes, contextSelections])
 
   // Send message (synchronous, no streaming)
   const sendMessage = useCallback(async (message: string, modelOverride?: string) => {
@@ -197,7 +191,7 @@ export function useNotebookChat({ notebookId, sources, notes, contextSelections 
         })
       } catch (err: unknown) {
         const error = err as { response?: { data?: { detail?: string } }, message?: string };
-        toast.error(getApiErrorMessage(error.response?.data?.detail || error.message, (key) => t(key), 'apiErrors.failedToCreateSession'))
+        toast.error(getApiErrorMessage(error.response?.data || error.message, (key) => t(key), 'apiErrors.failedToCreateSession'))
         return
       }
     }
@@ -213,14 +207,17 @@ export function useNotebookChat({ notebookId, sources, notes, contextSelections 
     setIsSending(true)
 
     try {
-      // Build context and send message
-      const context = await buildContext()
+      const contextSelection = await buildContext()
       const response = await chatApi.sendMessage({
         session_id: sessionId,
         message,
-        context,
+        context_selection: contextSelection,
         model_override: modelOverride ?? (currentSession?.model_override ?? undefined)
       })
+
+      setTokenCount(response.token_count)
+      setCharCount(response.char_count)
+      setCitations(response.citations)
 
       // Update messages with API response
       setMessages(response.messages)
@@ -230,7 +227,7 @@ export function useNotebookChat({ notebookId, sources, notes, contextSelections 
     } catch (err: unknown) {
       const error = err as { response?: { data?: { detail?: string } }, message?: string };
       console.error('Error sending message:', error)
-      toast.error(getApiErrorMessage(error.response?.data?.detail || error.message, (key) => t(key), 'apiErrors.failedToSendMessage'))
+      toast.error(getApiErrorMessage(error.response?.data || error.message, (key) => t(key), 'apiErrors.failedToSendMessage'))
       // Remove optimistic message on error
       setMessages(prev => prev.filter(msg => !msg.id.startsWith('temp-')))
     } finally {
@@ -250,6 +247,7 @@ export function useNotebookChat({ notebookId, sources, notes, contextSelections 
   // Switch session
   const switchSession = useCallback((sessionId: string) => {
     setCurrentSessionId(sessionId)
+    setCitations([])
   }, [])
 
   // Create session
@@ -309,6 +307,7 @@ export function useNotebookChat({ notebookId, sources, notes, contextSelections 
     loadingSessions,
     tokenCount,
     charCount,
+    citations,
     pendingModelOverride,
 
     // Actions

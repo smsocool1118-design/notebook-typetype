@@ -41,15 +41,33 @@ def _tenant_where_clause(model_cls: Type["ObjectModel"]) -> str:
 
     - Not tenant-scoped table → no filter.
     - No current user → no filter (single-user / legacy mode).
-    - Current user set → include rows owned by the user OR shared (user_id
-      is none/null), so users still see system/shared data.
+    - Current user set → include rows owned by the user. A model may opt in
+      to a narrowly-defined shared predicate for immutable system records.
     """
     if not getattr(model_cls, "tenant_scoped", True):
         return ""
     uid = get_current_user_id()
     if not uid:
         return ""
-    return "WHERE user_id = $user_id OR user_id IS NONE"
+    shared_clause = getattr(model_cls, "tenant_shared_clause", None)
+    if shared_clause:
+        return f"WHERE user_id = $user_id OR ({shared_clause})"
+    return "WHERE user_id = $user_id"
+
+
+async def _assert_tenant_write_access(
+    model_cls: Type["ObjectModel"], record_id: str
+) -> None:
+    """Reject mutations unless the current tenant owns the record."""
+    uid = get_current_user_id()
+    if not uid or not getattr(model_cls, "tenant_scoped", True):
+        return
+    result = await repo_query(
+        "SELECT VALUE id FROM $id WHERE user_id = $user_id LIMIT 1",
+        {"id": ensure_record_id(record_id), "user_id": uid},
+    )
+    if not result:
+        raise NotFoundError(f"{model_cls.table_name} with id {record_id} not found")
 
 
 class ObjectModel(BaseModel):
@@ -59,10 +77,14 @@ class ObjectModel(BaseModel):
     # Tables that own their data per tenant. Override to False on shared tables
     # (e.g. system transformations, the User table itself).
     tenant_scoped: ClassVar[bool] = True
+    # Shared rows are hidden by default in JWT mode. Models may opt in with a
+    # predicate that can only match trusted system records.
+    tenant_shared_clause: ClassVar[Optional[str]] = None
     created: Optional[datetime] = None
     updated: Optional[datetime] = None
     # Tenant owner. Stamped on save() from the request context; used to filter
-    # on get_all(). None means "shared / legacy" data visible to everyone.
+    # on every CRUD operation. Legacy rows with no owner are deliberately not
+    # visible in JWT mode until an administrator assigns them.
     user_id: Optional[str] = None
 
     @classmethod
@@ -110,7 +132,7 @@ class ObjectModel(BaseModel):
                             f"Invalid order_by clause: '{clause.strip()}'"
                         )
 
-                validated_order_by = ", ".join(validiated_clauses)
+                validated_order_by = ", ".join(validated_clauses)
                 where_clause = _tenant_where_clause(cls)
                 query = f"SELECT * FROM {table_name} {where_clause} ORDER BY {validated_order_by}"
             else:
@@ -150,7 +172,20 @@ class ObjectModel(BaseModel):
                     raise InvalidInputError(f"No class found for table {table_name}")
                 target_class = cast(Type[T], found_class)
 
-            result = await repo_query("SELECT * FROM $id", {"id": ensure_record_id(id)})
+            uid = get_current_user_id()
+            if uid and target_class.tenant_scoped:
+                shared_clause = target_class.tenant_shared_clause
+                predicate = "user_id = $user_id"
+                if shared_clause:
+                    predicate += f" OR ({shared_clause})"
+                result = await repo_query(
+                    f"SELECT * FROM $id WHERE {predicate}",  # noqa: S608
+                    {"id": ensure_record_id(id), "user_id": uid},
+                )
+            else:
+                result = await repo_query(
+                    "SELECT * FROM $id", {"id": ensure_record_id(id)}
+                )
             if result:
                 return target_class(**result[0])
             else:
@@ -194,6 +229,9 @@ class ObjectModel(BaseModel):
                 data["created"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 repo_result = await repo_create(self.__class__.table_name, data)
             else:
+                await _assert_tenant_write_access(self.__class__, self.id)
+                if self.__class__.tenant_scoped and get_current_user_id():
+                    data["user_id"] = get_current_user_id()
                 data["created"] = (
                     self.created.strftime("%Y-%m-%d %H:%M:%S")
                     if isinstance(self.created, datetime)
@@ -231,7 +269,7 @@ class ObjectModel(BaseModel):
         # For updates we keep the existing user_id (already loaded on self).
         if self.__class__.tenant_scoped and self.id is None:
             ctx_user = get_current_user_id()
-            if ctx_user and not data.get("user_id"):
+            if ctx_user:
                 data["user_id"] = ctx_user
         return {
             key: value
@@ -243,6 +281,7 @@ class ObjectModel(BaseModel):
         if self.id is None:
             raise InvalidInputError("Cannot delete object without an ID")
         try:
+            await _assert_tenant_write_access(self.__class__, self.id)
             logger.debug(f"Deleting record with id {self.id}")
             return await repo_delete(self.id)
         except Exception as e:
@@ -254,13 +293,23 @@ class ObjectModel(BaseModel):
             )
 
     async def relate(
-        self, relationship: str, target_id: str, data: Optional[Dict] = {}
+        self, relationship: str, target_id: str, data: Optional[Dict] = None
     ) -> Any:
         if not relationship or not target_id or not self.id:
             raise InvalidInputError("Relationship and target ID must be provided")
         try:
+            await _assert_tenant_write_access(self.__class__, self.id)
+            target_table = target_id.split(":", 1)[0]
+            target_class = self._get_class_by_table_name(target_table)
+            if get_current_user_id() and target_class is None:
+                raise InvalidInputError(f"Unknown relationship target: {target_table}")
+            if target_class is not None:
+                await _assert_tenant_write_access(target_class, target_id)
             return await repo_relate(
-                source=self.id, relationship=relationship, target=target_id, data=data
+                source=self.id,
+                relationship=relationship,
+                target=target_id,
+                data=data or {},
             )
         except Exception as e:
             logger.error(f"Error creating relationship: {str(e)}")

@@ -123,6 +123,19 @@ tiers:
 
 ### 第 4 步：启动服务
 
+Windows 本机开发可直接使用统一启动器，它会自动选择可用的 SurrealDB
+端口，并检查数据库、API、worker、迁移和模型配置。为避免 Windows 下
+Turbopack/PostCSS 子进程失控，启动器使用 standalone 生产模式；当前端源码
+比现有构建更新时，会自动执行本地 production build：
+
+```powershell
+.\scripts\start-local.ps1
+.\scripts\status-local.ps1
+.\scripts\doctor.ps1
+# 停止全部本地服务
+.\scripts\stop-local.ps1
+```
+
 ```bash
 # 终端 1：启动数据库
 docker compose up -d surrealdb
@@ -131,7 +144,8 @@ docker compose up -d surrealdb
 NO_PROXY="localhost,127.0.0.1,::1" uv run --env-file .env python run_api.py
 
 # 终端 3：启动后台任务处理（处理文档向量化等异步任务，必须启动）
-NO_PROXY="localhost,127.0.0.1,::1" uv run --env-file .env surreal-commands-worker --import-modules commands
+# Windows 本地建议使用仓库内启动器，避免控制台编码导致 worker 退出
+NO_PROXY="localhost,127.0.0.1,::1" uv run --env-file .env python run_worker.py
 
 # 终端 4：启动前端
 cd frontend && npm run dev
@@ -147,6 +161,16 @@ cd frontend && npm run dev
 ### 第 5 步：访问
 
 打开 http://localhost:3000 即可使用。
+
+本地数据可通过 `POST /api/system/backups` 创建完整备份，通过
+`GET /api/system/backups` 查看备份。恢复前先停止写入，然后执行：
+
+```powershell
+.\scripts\restore-local.ps1 -BackupId "manual-YYYYMMDDTHHMMSSZ" -ConfirmRestore
+```
+
+排障时可下载 `/api/system/diagnostics`，诊断包只包含脱敏后的服务状态和
+日志尾部，不包含上传文档正文或 API 密钥。
 
 | 服务 | 地址 |
 |------|------|

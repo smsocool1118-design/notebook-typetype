@@ -86,7 +86,12 @@ class DefaultPromptTranslation(BaseModel):
 
 class Transformation(ObjectModel):
     table_name: ClassVar[str] = "transformation"
-    tenant_scoped: ClassVar[bool] = False  # system templates shared by all users
+    tenant_scoped: ClassVar[bool] = True
+    # Only ownerless built-in templates are shared. User-created records are
+    # always private, even if a caller supplies a system-looking key.
+    tenant_shared_clause: ClassVar[str] = (
+        "user_id IS NONE AND system_key IS NOT NONE"
+    )
     name: str
     title: str
     description: str

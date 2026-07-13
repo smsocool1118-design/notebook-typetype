@@ -15,13 +15,6 @@ export function SetupBanner() {
   const { data: credentialStatus } = useCredentialStatus()
   const { data: envStatus } = useEnvStatus()
 
-  // In managed (cloud-service) mode, models are operator-configured via
-  // config/models.yaml. The encryption / env-migration warnings below are
-  // per-user concerns that don't apply, so suppress the banner entirely.
-  if (managedMode?.enabled) {
-    return null
-  }
-
   const encryptionReady = credentialStatus?.encryption_configured ?? true
 
   const providersToMigrate = useMemo(() => {
@@ -34,6 +27,13 @@ export function SetupBanner() {
     }
     return providers
   }, [envStatus, credentialStatus])
+
+  // In managed (cloud-service) mode, models are operator-configured via
+  // config/models.yaml. The encryption / env-migration warnings below are
+  // per-user concerns that don't apply, so suppress the banner entirely.
+  if (managedMode?.enabled) {
+    return null
+  }
 
   if (encryptionReady && providersToMigrate.length === 0) {
     return null

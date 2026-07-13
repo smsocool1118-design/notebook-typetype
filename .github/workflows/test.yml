@@ -15,8 +15,12 @@ permissions:
 
 jobs:
   backend:
-    name: Backend Tests
-    runs-on: ubuntu-latest
+    name: Backend Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -34,6 +38,9 @@ jobs:
 
       - name: Run tests
         run: uv run pytest tests/ -v
+
+      - name: Run Ruff
+        run: uv run ruff check api open_notebook commands tests
 
   frontend:
     name: Frontend Tests
@@ -57,3 +64,9 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+      - name: Run lint
+        run: npm run lint
+
+      - name: Build production frontend
+        run: npm run build

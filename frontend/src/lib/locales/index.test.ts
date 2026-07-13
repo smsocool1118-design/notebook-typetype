@@ -14,6 +14,21 @@ const getKeys = (obj: Record<string, unknown>, prefix = ''): string[] => {
   }, [])
 }
 
+const getStrings = (obj: Record<string, unknown>, prefix = ''): Record<string, string> => {
+  return Object.entries(obj).reduce<Record<string, string>>((result, [key, value]) => {
+    const fullKey = prefix ? `${prefix}.${key}` : key
+    if (typeof value === 'string') {
+      result[fullKey] = value
+    } else if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+      Object.assign(result, getStrings(value as Record<string, unknown>, fullKey))
+    }
+    return result
+  }, {})
+}
+
+const placeholders = (value: string) =>
+  [...value.matchAll(/\{\{?[^{}]+\}\}?|%[sdif]/g)].map(match => match[0]).sort()
+
 describe('Locale Parity', () => {
   const enKeys = getKeys(enUS)
 
@@ -31,6 +46,28 @@ describe('Locale Parity', () => {
       expect(extra, `Extra keys in ${code}: ${extra.join(', ')}`).toEqual([])
     },
   )
+
+  it.each(locales.map(([code, resource]) => [code, resource] as const))(
+    '%s should preserve interpolation placeholders',
+    (code, resource) => {
+      const english = getStrings(enUS)
+      const translated = getStrings(resource.translation as Record<string, unknown>)
+      const mismatches = Object.keys(english).filter(
+        key => JSON.stringify(placeholders(english[key])) !== JSON.stringify(placeholders(translated[key])),
+      )
+      expect(mismatches, `Placeholder mismatches in ${code}: ${mismatches.join(', ')}`).toEqual([])
+    },
+  )
+
+  it('non-baseline locale source files should not inherit en-US', () => {
+    const allowedAliases = new Set(['en-SG', 'zh-SG'])
+    const inherited = Object.keys(resources).filter(code => {
+      if (code === 'en-US' || allowedAliases.has(code)) return false
+      const source = fs.readFileSync(path.join(__dirname, code, 'index.ts'), 'utf-8')
+      return source.includes('...enUS') || source.includes("from '../en-US'")
+    })
+    expect(inherited, `Locales still inheriting en-US: ${inherited.join(', ')}`).toEqual([])
+  })
 })
 
 describe('Unused Key Detection', () => {
@@ -56,7 +93,17 @@ describe('Unused Key Detection', () => {
         .replace(/\?\./g, '.')
 
       const leafKeys = getKeys(enUS)
-      const unused = leafKeys.filter(key => !corpus.includes(key))
+      // These diagnostics are intentionally reserved for the connection
+      // overlay's expandable troubleshooting panel.
+      const reservedDiagnostics = new Set([
+        'common.diagnosticInfo',
+        'common.built',
+        'common.frontendUrl',
+        'common.checkConsoleLogs',
+      ])
+      const unused = leafKeys.filter(
+        key => !corpus.includes(key) && !reservedDiagnostics.has(key),
+      )
 
       expect(
         unused,

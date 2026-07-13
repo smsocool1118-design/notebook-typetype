@@ -12,8 +12,13 @@ from open_notebook.domain.notebook import ChatSession, Note, Notebook, Source
 from open_notebook.exceptions import (
     NotFoundError,
 )
+from open_notebook.graphs.chat import ensure_chat_graph_ready
 from open_notebook.graphs.chat import graph as chat_graph
 from open_notebook.utils.graph_utils import get_session_message_count
+from open_notebook.utils.retrieval_context import (
+    RetrievalCitation,
+    RetrievalContextService,
+)
 
 router = APIRouter()
 
@@ -59,14 +64,22 @@ class ChatSessionWithMessagesResponse(ChatSessionResponse):
     messages: List[ChatMessage] = Field(
         default_factory=list, description="Session messages"
     )
+    citations: List[RetrievalCitation] = Field(default_factory=list)
+    source_revisions: Dict[str, str] = Field(default_factory=dict)
+    retrieval_mode: Optional[str] = None
+    fallback_reason: Optional[str] = None
 
 
 class ExecuteChatRequest(BaseModel):
     session_id: str = Field(..., description="Chat session ID")
     message: str = Field(..., description="User message content")
-    context: Dict[str, Any] = Field(
-        ..., description="Chat context with sources and notes"
+    context: Optional[Dict[str, Any]] = Field(
+        None, description="Deprecated browser-built context"
     )
+    context_selection: Optional[Dict[str, Any]] = Field(
+        None, description="Selected source and note IDs; content is resolved server-side"
+    )
+    locale: str = Field("en-US", description="User interface locale")
     model_override: Optional[str] = Field(
         None, description="Optional model override for this message"
     )
@@ -75,6 +88,12 @@ class ExecuteChatRequest(BaseModel):
 class ExecuteChatResponse(BaseModel):
     session_id: str = Field(..., description="Session ID")
     messages: List[ChatMessage] = Field(..., description="Updated message list")
+    citations: List[RetrievalCitation] = Field(default_factory=list)
+    source_revisions: Dict[str, str] = Field(default_factory=dict)
+    retrieval_mode: str = "none"
+    fallback_reason: Optional[str] = None
+    token_count: int = 0
+    char_count: int = 0
 
 
 class BuildContextRequest(BaseModel):
@@ -189,11 +208,9 @@ async def get_session(session_id: str):
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
 
-        # Get session state from LangGraph to retrieve messages
-        # Use sync get_state() in a thread since SqliteSaver doesn't support async
-        thread_state = await asyncio.to_thread(
-            chat_graph.get_state,
-            config=RunnableConfig(configurable={"thread_id": full_session_id}),
+        await ensure_chat_graph_ready()
+        thread_state = await chat_graph.aget_state(
+            config=RunnableConfig(configurable={"thread_id": full_session_id})
         )
 
         # Extract messages from state
@@ -208,6 +225,7 @@ async def get_session(session_id: str):
                         timestamp=None,  # LangChain messages don't have timestamps by default
                     )
                 )
+        state_values = thread_state.values if thread_state and thread_state.values else {}
 
         # Find notebook_id (we need to query the relationship)
         # Ensure session_id has proper table prefix
@@ -238,6 +256,10 @@ async def get_session(session_id: str):
             updated=str(session.updated),
             message_count=len(messages),
             messages=messages,
+            citations=state_values.get("citations", []),
+            source_revisions=state_values.get("source_revisions", {}),
+            retrieval_mode=state_values.get("retrieval_mode"),
+            fallback_reason=state_values.get("fallback_reason"),
             model_override=getattr(session, "model_override", None),
         )
     except NotFoundError:
@@ -350,6 +372,19 @@ async def execute_chat(request: ExecuteChatRequest):
         notebook = None
         if notebook_query:
             notebook = await Notebook.get(notebook_query[0]["out"])
+        if not notebook:
+            raise HTTPException(status_code=404, detail="Notebook not found for session")
+
+        retrieval = await RetrievalContextService().for_notebook(
+            str(notebook.id),
+            request.message,
+            request.context_selection,
+        )
+        if retrieval.fallback_reason == "source_text_not_loaded":
+            raise HTTPException(
+                status_code=422,
+                detail="Selected sources do not contain loaded document text",
+            )
 
         # Determine model override (per-request override takes precedence over session-level)
         model_override = (
@@ -358,18 +393,22 @@ async def execute_chat(request: ExecuteChatRequest):
             else getattr(session, "model_override", None)
         )
 
-        # Get current state
-        # Use sync get_state() in a thread since SqliteSaver doesn't support async
-        current_state = await asyncio.to_thread(
-            chat_graph.get_state,
-            config=RunnableConfig(configurable={"thread_id": full_session_id}),
+        await ensure_chat_graph_ready()
+        current_state = await chat_graph.aget_state(
+            config=RunnableConfig(configurable={"thread_id": full_session_id})
         )
 
         # Prepare state for execution
         state_values = current_state.values if current_state else {}
         state_values["messages"] = state_values.get("messages", [])
-        state_values["context"] = request.context
-        state_values["notebook"] = notebook
+        state_values["context"] = retrieval.context
+        state_values["citations"] = [
+            citation.model_dump() for citation in retrieval.citations
+        ]
+        state_values["source_revisions"] = retrieval.source_revisions
+        state_values["retrieval_mode"] = retrieval.retrieval_mode
+        state_values["fallback_reason"] = retrieval.fallback_reason
+        state_values["notebook"] = notebook.model_dump(mode="json")
         state_values["model_override"] = model_override
 
         # Add user message to state
@@ -379,7 +418,7 @@ async def execute_chat(request: ExecuteChatRequest):
         state_values["messages"].append(user_message)
 
         # Execute chat graph
-        result = chat_graph.invoke(
+        result = await chat_graph.ainvoke(
             input=state_values,  # type: ignore[arg-type]
             config=RunnableConfig(
                 configurable={
@@ -404,7 +443,16 @@ async def execute_chat(request: ExecuteChatRequest):
                 )
             )
 
-        return ExecuteChatResponse(session_id=request.session_id, messages=messages)
+        return ExecuteChatResponse(
+            session_id=request.session_id,
+            messages=messages,
+            citations=retrieval.citations,
+            source_revisions=retrieval.source_revisions,
+            retrieval_mode=retrieval.retrieval_mode,
+            fallback_reason=retrieval.fallback_reason,
+            token_count=retrieval.token_count,
+            char_count=retrieval.char_count,
+        )
     except NotFoundError:
         raise HTTPException(status_code=404, detail="Session not found")
     except Exception as e:

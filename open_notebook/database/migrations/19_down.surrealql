@@ -1,0 +1,15 @@
+REMOVE FIELD IF EXISTS processing ON TABLE source;
+REMOVE FIELD IF EXISTS asset.storage_key ON TABLE source;
+REMOVE FIELD IF EXISTS asset.filename ON TABLE source;
+REMOVE FIELD IF EXISTS asset.content_type ON TABLE source;
+REMOVE FIELD IF EXISTS asset.size ON TABLE source;
+REMOVE FIELD IF EXISTS asset.sha256 ON TABLE source;
+REMOVE FIELD IF EXISTS chunk_index ON TABLE source_embedding;
+REMOVE FIELD IF EXISTS char_start ON TABLE source_embedding;
+REMOVE FIELD IF EXISTS char_end ON TABLE source_embedding;
+REMOVE FIELD IF EXISTS page ON TABLE source_embedding;
+REMOVE FIELD IF EXISTS section ON TABLE source_embedding;
+REMOVE FIELD IF EXISTS content_hash ON TABLE source_embedding;
+REMOVE FIELD IF EXISTS source_revision ON TABLE source_embedding;
+REMOVE FIELD IF EXISTS embedding_model ON TABLE source_embedding;
+REMOVE FIELD IF EXISTS embedding_version ON TABLE source_embedding;

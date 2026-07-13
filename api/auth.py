@@ -213,13 +213,9 @@ class TenantContextMiddleware(BaseHTTPMiddleware):
     """
 
     async def dispatch(self, request: Request, call_next):
-        from open_notebook.database.tenant_context import (
-            set_current_tier,
-            set_current_user_id,
-        )
+        from open_notebook.database.tenant_context import user_context
 
         user_id = getattr(request.state, "user_id", None)
-        if user_id:
-            set_current_user_id(user_id)
-            set_current_tier(getattr(request.state, "user_tier", None))
-        return await call_next(request)
+        tier = getattr(request.state, "user_tier", None)
+        with user_context(user_id, tier):
+            return await call_next(request)
