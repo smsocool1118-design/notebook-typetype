@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -100,3 +101,53 @@ async def test_legacy_embed_single_item_routes_insights(monkeypatch):
     assert result.item_id == "source_insight:abc"
     assert result.item_type == "insight"
     assert result.chunks_created == 0
+
+
+@pytest.mark.asyncio
+async def test_mark_source_embedding_terminal_ready(monkeypatch):
+    """Async hand-off: successful embedding drives the source to `ready`."""
+    saved = {}
+
+    async def fake_save():
+        saved.update(source.processing)
+
+    source = SimpleNamespace(full_text="hello", processing={"stage": "embedding"})
+    source.save = fake_save
+    monkeypatch.setattr(
+        embedding_commands.Source, "get", AsyncMock(return_value=source)
+    )
+
+    await embedding_commands._mark_source_embedding_terminal(
+        "source:abc", stage="ready", progress=100, embedded_chunks=7
+    )
+
+    assert saved["stage"] == "ready"
+    assert saved["progress"] == 100
+    assert saved["embedded_chunks"] == 7
+    assert saved["error_code"] is None
+    assert saved["completed_at"]
+
+
+@pytest.mark.asyncio
+async def test_mark_source_embedding_terminal_failure_is_partial_when_text_exists(
+    monkeypatch,
+):
+    """A permanent embed failure leaves extracted text usable → `partial`."""
+    source = SimpleNamespace(full_text="extracted text", processing={})
+    source.save = AsyncMock()
+    monkeypatch.setattr(
+        embedding_commands.Source, "get", AsyncMock(return_value=source)
+    )
+
+    await embedding_commands._mark_source_embedding_terminal(
+        "source:abc",
+        stage="failed",
+        progress=80,
+        error_code="embedding_failed",
+        error_message="boom",
+    )
+
+    assert source.processing["stage"] == "partial"
+    assert source.processing["error_code"] == "embedding_failed"
+    assert source.processing["error_message"] == "boom"
+    source.save.assert_awaited_once()

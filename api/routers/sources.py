@@ -226,6 +226,32 @@ def _processing_state(stage: str, progress: int, **extra: Any) -> dict[str, Any]
     }
 
 
+async def _worker_is_alive(max_age_seconds: int = 15) -> bool:
+    """Return True when a background worker is beating its heartbeat recently.
+
+    Used to avoid falsely marking in-flight async work (e.g. a long embedding)
+    as `stalled`: if a worker is alive it can still be making progress.
+    """
+    try:
+        rows = await repo_query("SELECT heartbeat_at FROM system_runtime:worker")
+    except Exception:
+        return False
+    if not rows:
+        return False
+    heartbeat_at = rows[0].get("heartbeat_at")
+    if isinstance(heartbeat_at, str):
+        try:
+            heartbeat_at = datetime.fromisoformat(heartbeat_at.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+    if not isinstance(heartbeat_at, datetime):
+        return False
+    if heartbeat_at.tzinfo is None:
+        heartbeat_at = heartbeat_at.replace(tzinfo=timezone.utc)
+    age = (datetime.now(timezone.utc) - heartbeat_at).total_seconds()
+    return age <= max_age_seconds
+
+
 def parse_source_form_data(
     type: str = Form(...),
     notebook_id: Optional[str] = Form(None),
@@ -895,8 +921,16 @@ async def get_source_status(source_id: str):
                 if updated_at.tzinfo is None:
                     updated_at = updated_at.replace(tzinfo=timezone.utc)
                 stale_after = int(os.getenv("SOURCE_STALLED_SECONDS", "120"))
+                hard_timeout = int(os.getenv("SOURCE_EMBEDDING_TIMEOUT_SECONDS", "1800"))
                 age = (datetime.now(timezone.utc) - updated_at).total_seconds()
-                if age > stale_after:
+                # Embedding/transformation now run as async child commands that
+                # don't bump updated_at while in flight, so a frozen timer alone
+                # doesn't mean the work died — a large embed can legitimately run
+                # for minutes. Only declare `stalled` when the per-source timer is
+                # old AND no worker is actually alive to make progress, or when an
+                # absolute hard timeout is exceeded as a safety net.
+                worker_alive = await _worker_is_alive()
+                if age > hard_timeout or (age > stale_after and not worker_alive):
                     source.processing = _processing_state(
                         "stalled",
                         int(source.processing.get("progress") or 0),

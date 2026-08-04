@@ -1,12 +1,10 @@
-import asyncio
-import os
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
 from pydantic import BaseModel
-from surreal_commands import CommandOutput, command, get_command_status
+from surreal_commands import CommandOutput, command
 
 from commands.tenant import TenantCommandInput, tenant_command
 from open_notebook.database.repository import ensure_record_id
@@ -60,44 +58,6 @@ async def _set_processing(source: Source, stage: str, progress: int, **extra: An
         **extra,
     }
     await source.save()
-
-
-def _command_status_name(status: Any) -> str:
-    raw = getattr(status, "status", "unknown")
-    return str(getattr(raw, "value", raw)).lower()
-
-
-async def _wait_for_child_command(command_id: str, source: Source) -> int:
-    timeout = int(os.getenv("SOURCE_EMBEDDING_TIMEOUT_SECONDS", "1800"))
-    deadline = time.monotonic() + timeout
-    await _set_processing(
-        source,
-        "embedding",
-        80,
-        embedding_command_id=command_id,
-    )
-
-    while time.monotonic() < deadline:
-        result = await get_command_status(command_id)
-        status = _command_status_name(result)
-        if status == "completed":
-            payload = getattr(result, "result", None)
-            if isinstance(payload, dict) and payload.get("success") is False:
-                raise ValueError(
-                    payload.get("error_message") or "Embedding command failed"
-                )
-            chunks = await source.get_embedded_chunks()
-            if chunks <= 0:
-                raise ValueError("Embedding completed without creating any chunks")
-            return chunks
-        if status in {"failed", "cancelled", "canceled"}:
-            raise ValueError(
-                getattr(result, "error_message", None)
-                or f"Embedding command ended with status {status}"
-            )
-        await asyncio.sleep(1)
-
-    raise TimeoutError(f"Embedding did not complete within {timeout} seconds")
 
 
 @command(
@@ -179,33 +139,50 @@ async def process_source_command(
 
         processed_source = result["source"]
 
-        embedded_chunks = 0
-        embedding_command_id = result.get("embedding_command_id")
-        if input_data.embed:
-            if not embedding_command_id:
-                raise ValueError("Embedding was requested but no child task was created")
-            embedded_chunks = await _wait_for_child_command(
-                embedding_command_id, processed_source
-            )
-
         # 4. Gather processing results (notebook associations handled by source_graph)
-        # Note: embedding is fire-and-forget (async job), so we can't query the
-        # count here — it hasn't completed yet. The embed_source_command logs
-        # the actual count when it finishes.
         insights_list = await processed_source.get_insights()
         insights_created = len(insights_list)
 
         processing_time = time.time() - start_time
-        await _set_processing(
-            processed_source,
-            "ready",
-            100,
-            embedded_chunks=embedded_chunks,
-            completed_at=datetime.now(timezone.utc).isoformat(),
-            error_code=None,
-            error_message=None,
-        )
-        embed_status = "completed" if input_data.embed else "skipped"
+
+        # Embedding runs as a separate worker command. We must NOT block this
+        # worker slot polling for the child to finish — with a bounded worker
+        # pool, several parents each waiting on a child that itself needs a free
+        # slot deadlocks the pool. Instead we hand off: record the child command
+        # id, leave the source in the `embedding` stage, and let
+        # embed_source_command write the terminal `ready`/`failed` state when it
+        # completes. See embed_source_command in commands/embedding_commands.py.
+        embedding_command_id = result.get("embedding_command_id")
+        if input_data.embed and embedding_command_id:
+            await _set_processing(
+                processed_source,
+                "embedding",
+                80,
+                embedding_command_id=embedding_command_id,
+                completed_at=None,
+                error_code=None,
+                error_message=None,
+            )
+            embed_status = "submitted"
+        else:
+            # Nothing to embed (embed disabled, or extraction produced no
+            # embeddable text): this source is already fully processed.
+            await _set_processing(
+                processed_source,
+                "ready",
+                100,
+                embedded_chunks=0,
+                completed_at=datetime.now(timezone.utc).isoformat(),
+                error_code=None,
+                error_message=None,
+            )
+            if input_data.embed:
+                logger.warning(
+                    f"Embedding requested for {processed_source.id} but no child "
+                    "task was created (no embeddable text); marking ready."
+                )
+            embed_status = "skipped"
+
         logger.info(
             f"Successfully processed source: {processed_source.id} in {processing_time:.2f}s"
         )
@@ -216,7 +193,7 @@ async def process_source_command(
         return SourceProcessingOutput(
             success=True,
             source_id=str(processed_source.id),
-            embedded_chunks=embedded_chunks,
+            embedded_chunks=0,
             insights_created=insights_created,
             processing_time=processing_time,
         )

@@ -1,6 +1,7 @@
 import hashlib
 import time
-from typing import Dict, List, Literal, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Literal, Optional
 
 from loguru import logger
 from pydantic import BaseModel
@@ -24,6 +25,52 @@ def full_model_dump(model):
         return [full_model_dump(item) for item in model]
     else:
         return model
+
+
+async def _mark_source_embedding_terminal(
+    source_id: str,
+    *,
+    stage: str,
+    progress: int,
+    embedded_chunks: Optional[int] = None,
+    error_code: Optional[str] = None,
+    error_message: Optional[str] = None,
+) -> None:
+    """Write the terminal source lifecycle state after async embedding finishes.
+
+    process_source hands off embedding as a child command instead of blocking a
+    worker slot, so this child owns the final `ready`/`partial`/`failed`
+    transition. Best-effort: a failure to update state must never mask the
+    embedding result itself.
+    """
+    try:
+        source = await Source.get(source_id)
+        if not source:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        extra: dict[str, Any] = {"updated_at": now}
+        if error_code is not None:
+            # Text was already extracted; vectors are what failed → `partial`
+            # (usable for full-text fallback), unless there is no text at all.
+            stage = "partial" if (source.full_text and source.full_text.strip()) else "failed"
+            extra.update(
+                error_code=error_code, error_message=error_message, failed_at=now
+            )
+        else:
+            if embedded_chunks is not None:
+                extra["embedded_chunks"] = embedded_chunks
+            extra.update(completed_at=now, error_code=None, error_message=None)
+        source.processing = {
+            **(source.processing or {}),
+            "stage": stage,
+            "progress": progress,
+            **extra,
+        }
+        await source.save()
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning(
+            "Could not update processing state for source {}: {}", source_id, exc
+        )
 
 
 def get_command_id(input_data: CommandInput) -> str:
@@ -480,6 +527,15 @@ async def embed_source_command(input_data: EmbedSourceInput) -> EmbedSourceOutpu
             f"{total_chunks} chunks in {processing_time:.2f}s"
         )
 
+        # Event-driven hand-off: process_source no longer blocks waiting for this
+        # child. We own the terminal lifecycle transition to `ready`.
+        await _mark_source_embedding_terminal(
+            input_data.source_id,
+            stage="ready",
+            progress=100,
+            embedded_chunks=total_chunks,
+        )
+
         return EmbedSourceOutput(
             success=True,
             source_id=input_data.source_id,
@@ -491,6 +547,17 @@ async def embed_source_command(input_data: EmbedSourceInput) -> EmbedSourceOutpu
         cmd_id = get_command_id(input_data)
         logger.error(
             f"Failed to embed source {input_data.source_id} (command: {cmd_id}): {e}"
+        )
+        # Permanent failure: record a retryable terminal state so the source does
+        # not sit in `embedding` forever now that process_source hands off.
+        message = str(e)
+        error_code = message.split(":", 1)[0] if ":" in message else "embedding_failed"
+        await _mark_source_embedding_terminal(
+            input_data.source_id,
+            stage="failed",
+            progress=80,
+            error_code=error_code,
+            error_message=message,
         )
         raise
     except Exception as e:
