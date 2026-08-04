@@ -88,11 +88,11 @@ export function ChatPanel({
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const { openModal } = useModalManager()
 
-  const handleReferenceClick = (type: string, id: string) => {
+  const handleReferenceClick = (type: string, id: string, highlight?: string) => {
     const modalType = type === 'source_insight' ? 'insight' : type as 'source' | 'note' | 'insight'
 
     try {
-      openModal(modalType, id)
+      openModal(modalType, id, highlight ? { highlight } : undefined)
       // Note: The modal system uses URL parameters and doesn't throw errors for missing items.
       // The modal component itself will handle displaying "not found" states.
       // This try-catch is here for future enhancements or unexpected errors.
@@ -280,7 +280,7 @@ export function ChatPanel({
                   size="sm"
                   className="h-7 max-w-full gap-1 text-xs"
                   title={citation.snippet}
-                  onClick={() => handleReferenceClick('source', citation.source_id)}
+                  onClick={() => handleReferenceClick('source', citation.source_id, citation.snippet)}
                 >
                   <FileText className="h-3 w-3 shrink-0" />
                   [{citation.citation_id}] {citation.source_title}

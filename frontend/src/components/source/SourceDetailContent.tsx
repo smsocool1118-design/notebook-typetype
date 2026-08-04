@@ -1,6 +1,7 @@
 'use client'
 
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import { useSearchParams } from 'next/navigation'
 import { useQueryClient } from '@tanstack/react-query'
 import { isAxiosError } from 'axios'
 import ReactMarkdown from 'react-markdown'
@@ -79,6 +80,37 @@ interface SourceDetailContentProps {
   onClose?: () => void
 }
 
+const normalizeForMatch = (value: string): string =>
+  value.replace(/\s+/g, ' ').trim().toLowerCase()
+
+/**
+ * Scroll to and briefly highlight the block that contains a cited passage.
+ *
+ * Retrieval citations carry a text `snippet` rather than reliable character
+ * offsets into the *rendered* markdown, so we locate by text: walk the rendered
+ * text nodes for a normalized prefix of the snippet and flash the containing
+ * block. Returns true when a match was found and highlighted.
+ */
+const highlightSnippet = (container: HTMLElement, snippet: string): boolean => {
+  const needle = normalizeForMatch(snippet).slice(0, 60)
+  if (needle.length < 8) return false
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT)
+  let node: Node | null = walker.nextNode()
+  while (node) {
+    if (normalizeForMatch(node.textContent || '').includes(needle)) {
+      const el = node.parentElement
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        el.classList.add('citation-flash')
+        window.setTimeout(() => el.classList.remove('citation-flash'), 2600)
+        return true
+      }
+    }
+    node = walker.nextNode()
+  }
+  return false
+}
+
 export function SourceDetailContent({
   sourceId,
   showChatButton = false,
@@ -87,6 +119,9 @@ export function SourceDetailContent({
 }: SourceDetailContentProps) {
   const { t, language } = useTranslation()
   const queryClient = useQueryClient()
+  const searchParams = useSearchParams()
+  const highlightParam = searchParams?.get('highlight') || null
+  const contentRef = useRef<HTMLDivElement>(null)
   const [source, setSource] = useState<SourceDetailResponse | null>(null)
   const [insights, setInsights] = useState<SourceInsightResponse[]>([])
   const [transformations, setTransformations] = useState<Transformation[]>([])
@@ -151,6 +186,22 @@ export function SourceDetailContent({
       void fetchTransformations()
     }
   }, [fetchInsights, fetchSource, fetchTransformations, sourceId])
+
+  // Deep-link from a retrieval citation: once the content has rendered, scroll
+  // to and flash the cited passage. Retry a few times because ReactMarkdown may
+  // still be mounting when this first runs.
+  useEffect(() => {
+    if (!highlightParam || !source?.full_text) return
+    let attempts = 0
+    let timer: ReturnType<typeof setTimeout>
+    const tryHighlight = () => {
+      const container = contentRef.current
+      if (container && highlightSnippet(container, highlightParam)) return
+      if (attempts++ < 6) timer = setTimeout(tryHighlight, 250)
+    }
+    timer = setTimeout(tryHighlight, 250)
+    return () => clearTimeout(timer)
+  }, [highlightParam, source?.full_text])
 
   const createInsight = async () => {
     if (!selectedTransformation) {
@@ -525,7 +576,7 @@ export function SourceDetailContent({
                     )}
                   </div>
                 )}
-                <div className="prose prose-sm prose-neutral dark:prose-invert max-w-none prose-headings:font-semibold prose-a:text-blue-600 prose-code:bg-muted prose-code:px-1 prose-code:py-0.5 prose-code:rounded prose-p:mb-4 prose-p:leading-7 prose-li:mb-2">
+                <div ref={contentRef} className="prose prose-sm prose-neutral dark:prose-invert max-w-none prose-headings:font-semibold prose-a:text-blue-600 prose-code:bg-muted prose-code:px-1 prose-code:py-0.5 prose-code:rounded prose-p:mb-4 prose-p:leading-7 prose-li:mb-2">
                   <ReactMarkdown
                     remarkPlugins={[remarkGfm, remarkMath]}
                     rehypePlugins={[rehypeKatex]}
