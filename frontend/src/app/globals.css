@@ -197,3 +197,19 @@
     cursor: pointer !important;
   }
 }
+
+/* Transient highlight for a passage deep-linked from a retrieval citation. */
+@keyframes citation-flash-fade {
+  0% {
+    background-color: color-mix(in srgb, var(--primary) 35%, transparent);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.citation-flash {
+  animation: citation-flash-fade 2.6s ease-out;
+  border-radius: 0.25rem;
+  scroll-margin-top: 4rem;
+}
