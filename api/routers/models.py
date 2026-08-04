@@ -366,6 +366,34 @@ async def update_default_models(defaults_data: DefaultModelsResponse):
                 "Default embedding model changed; existing vectors were marked stale"
             )
 
+            # Auto-heal: re-embed the now-stale vectors with the new model instead
+            # of leaving sources silently un-embedded until a manual rebuild.
+            # Best-effort — a submit failure must not fail the settings update;
+            # the vectors stay marked stale and can be rebuilt manually.
+            try:
+                from api.command_service import CommandService
+
+                rebuild_id = await CommandService.submit_command_job(
+                    "open_notebook",
+                    "rebuild_embeddings",
+                    {
+                        "mode": "existing",
+                        "include_sources": True,
+                        "include_notes": True,
+                        "include_insights": True,
+                    },
+                )
+                logger.info(
+                    "Queued automatic embedding rebuild after model change: {}",
+                    rebuild_id,
+                )
+            except Exception as rebuild_error:
+                logger.warning(
+                    "Could not auto-queue embedding rebuild after model change; "
+                    "a manual rebuild is still available: {}",
+                    rebuild_error,
+                )
+
         # No cache refresh needed - next access will fetch fresh data from DB
 
         return DefaultModelsResponse(
