@@ -320,6 +320,20 @@ Database migrations run **automatically** when the API starts.
 3. (Optional) Create rollback: `migrations/XXX_description_down.surql`
 4. Restart API - migration runs on startup
 
+#### Upgrading a JWT deployment past migration 19 (tenant isolation)
+
+Migration **19** tightened tenant queries from `user_id = $uid OR user_id IS NONE`
+to a strict `user_id = $uid`. Data created before JWT tenancy has `user_id = NONE`
+and would become invisible after the upgrade.
+
+- **Single-user deployments**: migration **22** auto-assigns all legacy rows to the
+  sole user — no action needed. A pre-migration backup is created automatically.
+- **Multi-user deployments**: ownership is ambiguous, so migration 22 makes no
+  changes. A platform admin (an `ADMIN_EMAILS` member) must assign legacy data per
+  user with `POST /auth/claim-legacy-data` (`{"email": "owner@example.com"}`).
+- **Rollback**: migration `22_down` is a deliberate no-op (the original NONE state
+  is not recorded); restore from the pre-migration backup to fully revert.
+
 ---
 
 ## Troubleshooting

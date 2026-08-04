@@ -1,0 +1,8 @@
+-- Ownership backfill is intentionally NOT reversed.
+--
+-- Un-assigning user_id would require knowing which rows were NONE before the
+-- backfill; that information is not recorded. Blindly clearing user_id would
+-- wipe ownership from data the single user legitimately created, so rollback is
+-- a deliberate no-op. Restore from the automatic pre-migration backup if you
+-- must return to the pre-22 state.
+RETURN true;

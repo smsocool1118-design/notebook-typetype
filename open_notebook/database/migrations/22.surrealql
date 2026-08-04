@@ -1,0 +1,26 @@
+-- Backfill ownership for data created before JWT tenancy.
+--
+-- Migration 19 tightened tenant queries from `user_id = $uid OR user_id IS NONE`
+-- to a strict `user_id = $uid`. Without this backfill, a single-user JWT
+-- deployment that upgrades would find all of its pre-JWT notebooks, sources and
+-- notes suddenly invisible until an admin ran /auth/claim-legacy-data by hand.
+--
+-- Strategy: only auto-assign when the deployment has EXACTLY ONE user (the
+-- common self-host case). Each statement guards on `array::len(... user) = 1`,
+-- so when there are 0 users (password/none mode) or >1 users (genuine
+-- multi-tenant, where ownership is ambiguous) nothing changes and the manual
+-- /auth/claim-legacy-data endpoint remains the path. The SET expression is only
+-- evaluated for matched rows, so type::string() never runs when no user exists.
+
+UPDATE notebook SET user_id = type::string((SELECT VALUE id FROM user)[0]) WHERE user_id IS NONE AND array::len((SELECT VALUE id FROM user)) = 1;
+UPDATE source SET user_id = type::string((SELECT VALUE id FROM user)[0]) WHERE user_id IS NONE AND array::len((SELECT VALUE id FROM user)) = 1;
+UPDATE note SET user_id = type::string((SELECT VALUE id FROM user)[0]) WHERE user_id IS NONE AND array::len((SELECT VALUE id FROM user)) = 1;
+UPDATE chat_session SET user_id = type::string((SELECT VALUE id FROM user)[0]) WHERE user_id IS NONE AND array::len((SELECT VALUE id FROM user)) = 1;
+UPDATE credential SET user_id = type::string((SELECT VALUE id FROM user)[0]) WHERE user_id IS NONE AND array::len((SELECT VALUE id FROM user)) = 1;
+UPDATE model SET user_id = type::string((SELECT VALUE id FROM user)[0]) WHERE user_id IS NONE AND array::len((SELECT VALUE id FROM user)) = 1;
+UPDATE episode_profile SET user_id = type::string((SELECT VALUE id FROM user)[0]) WHERE user_id IS NONE AND array::len((SELECT VALUE id FROM user)) = 1;
+UPDATE speaker_profile SET user_id = type::string((SELECT VALUE id FROM user)[0]) WHERE user_id IS NONE AND array::len((SELECT VALUE id FROM user)) = 1;
+UPDATE episode SET user_id = type::string((SELECT VALUE id FROM user)[0]) WHERE user_id IS NONE AND array::len((SELECT VALUE id FROM user)) = 1;
+UPDATE source_embedding SET user_id = type::string((SELECT VALUE id FROM user)[0]) WHERE user_id IS NONE AND array::len((SELECT VALUE id FROM user)) = 1;
+UPDATE source_insight SET user_id = type::string((SELECT VALUE id FROM user)[0]) WHERE user_id IS NONE AND array::len((SELECT VALUE id FROM user)) = 1;
+UPDATE transformation SET user_id = type::string((SELECT VALUE id FROM user)[0]) WHERE user_id IS NONE AND system_key IS NONE AND array::len((SELECT VALUE id FROM user)) = 1;
