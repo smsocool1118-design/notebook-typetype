@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 from collections import defaultdict
@@ -100,7 +101,10 @@ class RetrievalContextService:
         source_ids: list[str],
         note_ids: list[str] | None = None,
     ) -> RetrievalResult:
-        sources = [source for source_id in source_ids if (source := await Source.get(source_id))]
+        fetched_sources = await asyncio.gather(
+            *(Source.get(source_id) for source_id in source_ids)
+        )
+        sources = [source for source in fetched_sources if source]
         if not sources and not note_ids:
             return RetrievalResult(
                 context="No source content was selected.",
@@ -253,16 +257,32 @@ class RetrievalContextService:
     async def _expand_neighbors(
         self, ranked: list[dict[str, Any]], source_ids: list[Any]
     ) -> list[dict[str, Any]]:
-        all_rows = await repo_query(
-            """
-            SELECT id, source, order, chunk_index, char_start, char_end,
-                   page, content, content_hash
-            FROM source_embedding WHERE source IN $source_ids
-            """,
-            {"source_ids": source_ids},
-        )
+        # Only the immediate neighbours (order ± 1) of already-ranked chunks are
+        # needed, so fetch just those instead of loading every chunk of every
+        # selected source (which, for a notebook of large documents, pulls the
+        # entire embedding table minus vectors into memory on each query).
+        wanted_sources = {row.get("source") for row in ranked if row.get("source")}
+        wanted_orders: set[int] = set()
+        for row in ranked:
+            order = int(row.get("order", 0))
+            wanted_orders.update((order - 1, order + 1))
+        neighbor_rows: list[dict[str, Any]] = []
+        if wanted_sources and wanted_orders:
+            neighbor_rows = await repo_query(
+                """
+                SELECT id, source, order, chunk_index, char_start, char_end,
+                       page, content, content_hash
+                FROM source_embedding
+                WHERE source IN $source_ids AND order IN $orders
+                """,
+                {
+                    "source_ids": list(wanted_sources),
+                    "orders": list(wanted_orders),
+                },
+            )
         by_position = {
-            (str(row.get("source")), int(row.get("order", 0))): row for row in all_rows
+            (str(row.get("source")), int(row.get("order", 0))): row
+            for row in neighbor_rows
         }
         expanded: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -328,10 +348,13 @@ class RetrievalContextService:
             ]
             for row in (dense or insights)[:6]:
                 extras.append(f"Source insight ({row.get('insight_type')}):\n{row.get('content', '')}")
-        for note_id in note_ids:
-            note = await Note.get(note_id)
-            if note and note.content:
-                extras.append(f"Selected note ({note.title or 'Untitled'}):\n{note.content}")
+        if note_ids:
+            notes = await asyncio.gather(*(Note.get(note_id) for note_id in note_ids))
+            for note in notes:
+                if note and note.content:
+                    extras.append(
+                        f"Selected note ({note.title or 'Untitled'}):\n{note.content}"
+                    )
         for extra in extras:
             extra_tokens = token_count(extra)
             if used_tokens + extra_tokens > self.max_tokens:
