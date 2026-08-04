@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from loguru import logger
@@ -519,8 +519,15 @@ async def root():
 
 @app.get("/health")
 async def health():
-    """Backward-compatible readiness endpoint."""
-    return await readiness()
+    """Lightweight liveness probe.
+
+    Kept cheap on purpose: load balancers, container healthchecks and the
+    documented connectivity check (`curl .../health` → {"status": "ok"}) hit
+    this frequently, so it must not touch the database or probe models. Use
+    `/health/ready` for the full readiness report (DB, migrations, worker,
+    models).
+    """
+    return {"status": "ok"}
 
 
 @app.get("/health/live")
@@ -585,18 +592,35 @@ async def readiness():
     return await _system_status()
 
 
+def require_system_admin(request: Request) -> None:
+    """Gate operational endpoints (status/backups/diagnostics).
+
+    In jwt (multi-tenant) mode these expose cross-tenant operational data —
+    worker/DB health, backups, and redacted server logs — so restrict them to
+    an ADMIN_EMAILS member. In single-tenant modes (none/password) the whole
+    deployment is a single operator, so access stays open.
+    """
+    if get_auth_mode() != "jwt":
+        return
+    email = (getattr(request.state, "user_email", None) or "").lower()
+    admin_emails = os.environ.get("ADMIN_EMAILS", "")
+    admin_set = {e.strip().lower() for e in admin_emails.split(",") if e.strip()}
+    if not email or email not in admin_set:
+        raise HTTPException(status_code=403, detail="Admin privileges required.")
+
+
 @app.get("/api/system/status")
-async def system_status():
+async def system_status(_: None = Depends(require_system_admin)):
     return await _system_status()
 
 
 @app.get("/api/system/backups")
-async def system_backups():
+async def system_backups(_: None = Depends(require_system_admin)):
     return {"backups": list_backups()}
 
 
 @app.post("/api/system/backups")
-async def create_system_backup():
+async def create_system_backup(_: None = Depends(require_system_admin)):
     backup_path = await create_manual_backup()
     return {"status": "completed", "backup_id": backup_path.name}
 
@@ -613,7 +637,7 @@ def _redact_diagnostic_text(value: str) -> str:
 
 
 @app.get("/api/system/diagnostics")
-async def system_diagnostics():
+async def system_diagnostics(_: None = Depends(require_system_admin)):
     """Return a secret-scrubbed support bundle without user document data."""
     status = await _system_status()
     payload = io.BytesIO()
